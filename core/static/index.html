@@ -1,0 +1,1405 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Stad Gamethon Console</title>
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --sidebar: #10151c;
+      --panel: #161c24;
+      --card: #0e1319;
+      --border: #252e3a;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --cyan: #06b6d4;
+      --green: #16a34a;
+      --red: #dc2626;
+      --yellow: #ca8a04;
+      --purple: #8b5cf6;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+    code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    header.navbar {
+      height: 52px;
+      background: var(--sidebar);
+      border-bottom: 1px solid var(--border);
+      padding: 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      background: linear-gradient(135deg, var(--accent), var(--cyan));
+    }
+    .nav-right { display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--muted); }
+
+    .shell { display: flex; flex: 1; min-height: 0; }
+    aside {
+      width: 224px;
+      background: var(--sidebar);
+      border-right: 1px solid var(--border);
+      padding: 14px 10px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .side-sep {
+      height: 1px;
+      background: var(--border);
+      margin: 8px 6px;
+    }
+    .menu-btn {
+      width: 100%;
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .menu-btn .m-left { display: flex; align-items: center; gap: 9px; }
+    .menu-btn svg { width: 15px; height: 15px; opacity: 0.8; flex-shrink: 0; }
+    .menu-btn:hover { background: rgba(255,255,255,0.04); }
+    .menu-btn.active {
+      background: rgba(59,130,246,0.16);
+      border-color: rgba(59,130,246,0.42);
+      color: #93c5fd;
+      font-weight: 600;
+    }
+    .menu-btn.featured {
+      border-color: rgba(6,182,212,0.28);
+      background: rgba(6,182,212,0.06);
+    }
+    .menu-btn.featured.active {
+      background: rgba(6,182,212,0.18);
+      border-color: rgba(6,182,212,0.55);
+      color: #67e8f9;
+    }
+    .pill {
+      font-size: 11px;
+      background: #1f2733;
+      color: var(--muted);
+      padding: 1px 7px;
+      border-radius: 10px;
+    }
+    .pill.live {
+      background: rgba(6,182,212,0.2);
+      color: #67e8f9;
+    }
+
+    main.content { flex: 1; padding: 20px 24px; overflow-y: auto; min-width: 0; }
+    .err-banner {
+      background: rgba(220,38,38,0.14);
+      border: 1px solid var(--red);
+      color: #fca5a5;
+      padding: 10px 14px;
+      border-radius: 6px;
+      margin-bottom: 14px;
+      display: none;
+      font-size: 13px;
+    }
+    .toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .toolbar h2 { margin: 0; font-size: 16px; font-weight: 600; }
+    .filter-bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .filter-bar input { width: 220px; padding: 6px 10px; font-size: 12px; }
+    .filter-bar select { width: auto; min-width: 130px; padding: 6px 9px; font-size: 12px; }
+    .pager {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 14px;
+      border-top: 1px solid var(--border);
+      background: rgba(0,0,0,0.16);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .table-scroll { max-height: 360px; overflow-y: auto; }
+    .table-scroll thead th { position: sticky; top: 0; z-index: 2; background: #12171e; }
+
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      margin-bottom: 18px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      text-align: left;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    th {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      background: rgba(0,0,0,0.22);
+      font-weight: 600;
+    }
+    tr:last-child td { border-bottom: none; }
+    tbody tr.selectable { cursor: pointer; }
+    tbody tr.selectable:hover { background: rgba(255,255,255,0.03); }
+    tbody tr.selected-row { background: rgba(59,130,246,0.12); }
+
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: #1f2733;
+      color: var(--text);
+      border-radius: 5px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    button:hover { border-color: #4b5563; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-sm { padding: 4px 9px; font-size: 11px; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-cyan { background: #0891b2; border-color: #06b6d4; color: #fff; }
+    .btn-green { background: var(--green); border-color: var(--green); color: #fff; }
+    .btn-red { background: var(--red); border-color: var(--red); color: #fff; }
+    .btn-yellow { background: var(--yellow); border-color: var(--yellow); color: #fff; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 10px;
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .st-running { background: rgba(22,163,74,0.18); color: #4ade80; }
+    .st-stopped { background: rgba(139,148,158,0.18); color: var(--muted); }
+    .st-crashed { background: rgba(220,38,38,0.18); color: #f87171; }
+    .st-starting, .st-restarting, .st-pending { background: rgba(202,138,4,0.18); color: #facc15; }
+
+    .kind-bot { background: rgba(59,130,246,0.18); color: #93c5fd; }
+    .kind-dashboard { background: rgba(6,182,212,0.18); color: #67e8f9; }
+    .kind-visualizer { background: rgba(139,92,246,0.2); color: #c4b5fd; }
+    .kind-scheduler { background: rgba(245,158,11,0.18); color: #fcd34d; }
+
+    .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .err-text { color: #f87171; font-size: 12px; margin-top: 4px; }
+
+    pre#logs {
+      background: #070a0e;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 12px;
+      height: 340px;
+      overflow-y: auto;
+      font-size: 12px;
+      line-height: 1.45;
+      margin: 10px 0 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+    input, select {
+      width: 100%;
+      padding: 7px 10px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      color: var(--text);
+      font-size: 13px;
+    }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .check { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; }
+    .check input { width: auto; }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,0.65);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      width: 100%;
+      max-width: 520px;
+      padding: 20px;
+      max-height: 90vh;
+      overflow-y: auto;
+    }
+    .modal h3 { margin: 0 0 12px; font-size: 15px; font-weight: 600; }
+    .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+  </style>
+</head>
+<body>
+  <header class="navbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>Stad Gamethon Console</span>
+    </div>
+    <div class="nav-right">
+      <span id="metaInfo">Loading...</span>
+      <button onclick="refreshAll()">Refresh</button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside>
+      <button class="menu-btn active" id="menu-containers" onclick="switchPage('containers')">
+        <span class="m-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/></svg>
+          <span>Containers</span>
+        </span>
+        <span class="pill" id="pillContainers">0/0</span>
+      </button>
+
+      <button class="menu-btn featured" id="menu-webapps" onclick="switchPage('webapps')">
+        <span class="m-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+          <span>Web Views</span>
+        </span>
+        <span class="pill" id="pillWebapps">0</span>
+      </button>
+
+      <div class="side-sep"></div>
+
+      <button class="menu-btn" id="menu-images" onclick="switchPage('images')">
+        <span class="m-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+          <span>Images</span>
+        </span>
+        <span class="pill" id="pillImages">0</span>
+      </button>
+
+      <button class="menu-btn" id="menu-hosts" onclick="switchPage('hosts')">
+        <span class="m-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><line x1="3.6" y1="9" x2="20.4" y2="9"/><line x1="3.6" y1="15" x2="20.4" y2="15"/></svg>
+          <span>Hosts</span>
+        </span>
+        <span class="pill" id="pillHosts">0</span>
+      </button>
+
+      <button class="menu-btn" id="menu-teams" onclick="switchPage('teams')">
+        <span class="m-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>Teams</span>
+        </span>
+        <span class="pill" id="pillTeams">0</span>
+      </button>
+
+      <button class="menu-btn" id="menu-worlds" onclick="switchPage('worlds')">
+        <span class="m-left">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+          <span>Worlds</span>
+        </span>
+        <span class="pill" id="pillWorlds">0</span>
+      </button>
+    </aside>
+
+    <main class="content">
+      <div id="errBanner" class="err-banner"></div>
+
+      <!-- CONTAINERS -->
+      <section id="page-containers">
+        <div class="toolbar">
+          <h2>Containers</h2>
+        </div>
+
+        <div class="filter-bar">
+          <input id="cSearch" placeholder="Search..." oninput="cPage=1; renderContainersTable()" />
+          <select id="cWorldFilter" onchange="cPage=1; renderContainersTable()"></select>
+          <select id="cTeamFilter" onchange="cPage=1; renderContainersTable()"></select>
+          <select id="cStatusFilter" onchange="cPage=1; renderContainersTable()">
+            <option value="">All Statuses</option>
+            <option value="running">running</option>
+            <option value="stopped">stopped</option>
+            <option value="crashed">crashed</option>
+            <option value="starting">starting</option>
+            <option value="restarting">restarting</option>
+          </select>
+        </div>
+
+        <div class="panel">
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Pod / Image</th>
+                  <th>World</th>
+                  <th>Team</th>
+                  <th>Host</th>
+                  <th>Status</th>
+                  <th>Runtime</th>
+                  <th>Output</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="containersTbody"></tbody>
+            </table>
+          </div>
+          <div class="pager" id="containersPager"></div>
+        </div>
+
+        <div class="card">
+          <div class="toolbar" style="margin-bottom:4px">
+            <strong>Logs <span id="logTitle" class="sub"></span></strong>
+            <div class="actions">
+              <button class="btn-sm" onclick="copyLogs(0, this)">Copy All</button>
+              <input id="copyLinesN" type="number" min="1" max="600" value="50" style="width:68px; padding:3px 6px; font-size:11px;" />
+              <button class="btn-sm" onclick="copyLogs(parseInt(document.getElementById('copyLinesN').value || '50', 10), this)">Copy Last N</button>
+              <button class="btn-sm" onclick="refreshLogs()">Refresh</button>
+            </div>
+          </div>
+          <pre id="logs"></pre>
+        </div>
+      </section>
+
+      <!-- WEB VIEWS (Dashboards & Visualizers) -->
+      <section id="page-webapps" style="display:none">
+        <div class="toolbar">
+          <h2>Web Views</h2>
+          <div class="actions">
+            <select id="dashContainerSelect" style="width:auto; min-width:300px;" onchange="onWebappSelect(this.value)"></select>
+            <button onclick="reloadWebappFrame()">Reload</button>
+            <a id="dashOpenLink" href="#" target="_blank" style="display:none"><button type="button" class="btn-cyan">Open Tab</button></a>
+          </div>
+        </div>
+        <div id="dashEmpty" class="card sub">No running dashboard or visualizer containers.</div>
+        <div class="panel" id="dashFrameWrap" style="display:none; height:calc(100vh - 150px);">
+          <iframe id="dashFrame" style="width:100%; height:100%; border:0; background:#0b0f14;"></iframe>
+        </div>
+      </section>
+
+      <!-- IMAGES -->
+      <section id="page-images" style="display:none">
+        <div class="toolbar">
+          <h2>Images</h2>
+          <button class="btn-primary" onclick="openImageModal(null)">Create Image</button>
+        </div>
+
+        <div class="filter-bar">
+          <input id="iSearch" placeholder="Search..." oninput="iPage=1; renderImagesTable()" />
+          <select id="iWorldFilter" onchange="iPage=1; renderImagesTable()"></select>
+          <select id="iTeamFilter" onchange="iPage=1; renderImagesTable()"></select>
+        </div>
+
+        <div class="panel">
+          <div class="table-scroll" style="max-height: 540px;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>World</th>
+                  <th>Team</th>
+                  <th>Host</th>
+                  <th>Parameters</th>
+                  <th>Log Directory</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="imagesTbody"></tbody>
+            </table>
+          </div>
+          <div class="pager" id="imagesPager"></div>
+        </div>
+      </section>
+
+      <!-- HOSTS -->
+      <section id="page-hosts" style="display:none">
+        <div class="toolbar">
+          <h2>Hosts</h2>
+          <button class="btn-primary" onclick="openHostModal(null)">Create Host</button>
+        </div>
+        <div class="panel">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>World</th>
+                <th>Team</th>
+                <th>URL</th>
+                <th>Token</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="hostsTbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TEAMS -->
+      <section id="page-teams" style="display:none">
+        <div class="toolbar">
+          <h2>Teams</h2>
+          <button class="btn-primary" onclick="openTeamModal(null)">Create Team</button>
+        </div>
+        <div class="panel">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>World</th>
+                <th>Notes</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="teamsTbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- WORLDS -->
+      <section id="page-worlds" style="display:none">
+        <div class="toolbar">
+          <h2>Worlds</h2>
+          <button class="btn-primary" onclick="openWorldModal(null)">Create World</button>
+        </div>
+        <div class="panel">
+          <table>
+            <thead>
+              <tr>
+                <th>Slug</th>
+                <th>Name</th>
+                <th>Entrypoint</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="worldsTbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: WORLD -->
+  <div class="modal-backdrop" id="worldModal">
+    <div class="modal">
+      <h3 id="worldModalTitle">Create World</h3>
+      <form onsubmit="submitWorld(event)">
+        <input type="hidden" id="editWorldId" value="" />
+        <label>Slug</label>
+        <input id="worldSlug" required />
+        <label>Name</label>
+        <input id="worldName" required />
+        <label>Entrypoint</label>
+        <input id="worldScript" required />
+        <div class="modal-footer">
+          <button type="button" onclick="closeModal('worldModal')">Cancel</button>
+          <button type="submit" class="btn-primary">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: TEAM -->
+  <div class="modal-backdrop" id="teamModal">
+    <div class="modal">
+      <h3 id="teamModalTitle">Create Team</h3>
+      <form onsubmit="submitTeam(event)">
+        <input type="hidden" id="editTeamId" value="" />
+        <label>World</label>
+        <select id="teamWorldSelect" required></select>
+        <label>Name</label>
+        <input id="teamName" required />
+        <label>Notes</label>
+        <input id="teamNotes" />
+        <div class="modal-footer">
+          <button type="button" onclick="closeModal('teamModal')">Cancel</button>
+          <button type="submit" class="btn-primary">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: HOST -->
+  <div class="modal-backdrop" id="hostModal">
+    <div class="modal">
+      <h3 id="hostModalTitle">Create Host</h3>
+      <form onsubmit="submitHost(event)">
+        <input type="hidden" id="editHostId" value="" />
+        <label>World</label>
+        <select id="hostWorldSelect" onchange="updateHostTeamSelect()" required></select>
+        <label>Team</label>
+        <select id="hostTeamSelect" required></select>
+        <label>Name</label>
+        <input id="hostName" required />
+        <label>URL</label>
+        <input id="hostUrl" required />
+        <label>Token</label>
+        <input id="hostToken" type="password" />
+        <div class="modal-footer">
+          <button type="button" onclick="closeModal('hostModal')">Cancel</button>
+          <button type="submit" class="btn-primary">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL: IMAGE -->
+  <div class="modal-backdrop" id="imageModal">
+    <div class="modal">
+      <h3 id="imageModalTitle">Create Image</h3>
+      <form onsubmit="submitImage(event, false)">
+        <input type="hidden" id="editImageId" value="" />
+        <label>Name</label>
+        <input id="imageName" required />
+
+        <div class="row2">
+          <div>
+            <label>Type</label>
+            <select id="imageKind" onchange="onImageKindChange()">
+              <option value="bot">bot</option>
+              <option value="dashboard">dashboard</option>
+              <option value="visualizer">visualizer</option>
+              <option value="scheduler">scheduler</option>
+            </select>
+          </div>
+          <div>
+            <label>Entrypoint</label>
+            <input id="imageEntrypoint" />
+          </div>
+        </div>
+
+        <div id="imageLogNameWrap">
+          <label>Log Directory</label>
+          <input id="imageLogName" />
+        </div>
+
+        <div id="imageDashPortWrap" style="display:none">
+          <label>Port</label>
+          <input id="imageDashPort" type="number" value="8091" />
+        </div>
+
+        <div id="imageTargetWrap" style="display:none">
+          <label>Target Bot Image</label>
+          <select id="imageTargetSelect"></select>
+        </div>
+
+        <label>World</label>
+        <select id="imageWorldSelect" onchange="onImageWorldChange()" required></select>
+
+        <div class="row2">
+          <div>
+            <label>Team</label>
+            <select id="imageTeamSelect" onchange="updateImageHostSelect()" required></select>
+          </div>
+          <div>
+            <label>Host</label>
+            <select id="imageHostSelect" required></select>
+          </div>
+        </div>
+
+        <div id="botOnlyOpts">
+          <div class="row2">
+            <div>
+              <label>Round ID</label>
+              <input id="imageRoundId" />
+            </div>
+            <div>
+              <label>Max RPS</label>
+              <input id="imageMaxRps" type="number" step="0.1" value="2.5" />
+            </div>
+          </div>
+        </div>
+
+        <div class="row2">
+          <div>
+            <label>Restart Policy</label>
+            <select id="imageRestartPolicy">
+              <option value="on-failure">on-failure</option>
+              <option value="always">always</option>
+              <option value="no">no</option>
+            </select>
+          </div>
+          <div>
+            <label>Runtime</label>
+            <select id="imageRunnerMode">
+              <option value="auto">auto</option>
+              <option value="docker">docker</option>
+              <option value="subprocess">subprocess</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="snake3dOpts">
+          <label class="check">
+            <input type="checkbox" id="imageCollectSusp" />
+            Collect suspicious targets
+          </label>
+          <label>Suspicious Radius</label>
+          <input id="imageSuspRadius" type="number" value="12" />
+        </div>
+
+        <label>Extra Arguments</label>
+        <input id="imageExtraArgs" />
+
+        <div class="modal-footer">
+          <button type="button" onclick="closeModal('imageModal')">Cancel</button>
+          <button type="submit" class="btn-primary">Save</button>
+          <button type="button" class="btn-yellow" id="imageSaveRestartBtn" style="display:none" onclick="submitImage(event, true)">Save &amp; Restart</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+<script>
+let activePage = "containers";
+let selectedImageId = null;
+let selectedWebappId = null;
+let cPage = 1;
+let iPage = 1;
+const PAGE_SIZE = 25;
+let cache = { worlds: [], teams: [], hosts: [], images: [] };
+
+function isWebKind(k) { return k === "dashboard" || k === "visualizer"; }
+
+function showError(msg) {
+  const el = document.getElementById("errBanner");
+  if (!msg) { el.style.display = "none"; return; }
+  el.textContent = msg;
+  el.style.display = "block";
+}
+
+async function api(path, opts = {}) {
+  showError("");
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    showError(data.error || res.statusText);
+    throw new Error(data.error || res.statusText);
+  }
+  return data;
+}
+
+function openModal(id) { document.getElementById(id).classList.add("open"); }
+function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+
+function switchPage(page) {
+  activePage = page;
+  for (const p of ["containers", "webapps", "images", "hosts", "teams", "worlds"]) {
+    document.getElementById(`page-${p}`).style.display = p === page ? "block" : "none";
+    document.getElementById(`menu-${p}`).classList.toggle("active", p === page);
+  }
+  if (page === "webapps") renderWebappView();
+}
+
+function worldNameById(wid) {
+  const w = cache.worlds.find(x => x.id === wid);
+  return w ? w.name : wid;
+}
+
+function imageNameById(iid) {
+  const i = cache.images.find(x => x.id === iid);
+  return i ? i.name : iid;
+}
+
+async function loadMeta() {
+  const meta = await api("/api/meta");
+  document.getElementById("metaInfo").textContent =
+    `Docker: ${meta.docker_available ? "ready" : "fallback"} | DB: ${meta.db_path}`;
+}
+
+async function refreshAll() {
+  const [w, t, h, img] = await Promise.all([
+    api("/api/worlds"),
+    api("/api/teams"),
+    api("/api/hosts"),
+    api("/api/images"),
+  ]);
+  cache.worlds = w.worlds;
+  cache.teams = t.teams;
+  cache.hosts = h.hosts;
+  cache.images = img.images;
+
+  renderMenuCounts();
+  syncFilterOptions();
+  renderContainersTable();
+  renderWebappView();
+  renderImagesTable();
+  renderHostsTable();
+  renderTeamsTable();
+  renderWorldsTable();
+}
+
+function syncFilterOptions() {
+  const fillSelect = (id, allLabel, items, getVal, getLabel) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    const prev = el.value;
+    el.innerHTML = `<option value="">${allLabel}</option>` +
+      items.map(x => `<option value="${getVal(x)}">${getLabel(x)}</option>`).join("");
+    if (prev && items.some(x => getVal(x) === prev)) el.value = prev;
+  };
+  fillSelect("cWorldFilter", "All Worlds", cache.worlds, w => w.id, w => w.name);
+  fillSelect("iWorldFilter", "All Worlds", cache.worlds, w => w.id, w => w.name);
+  fillSelect("cTeamFilter", "All Teams", cache.teams, t => t.id, t => `${t.name} (${worldNameById(t.world_id)})`);
+  fillSelect("iTeamFilter", "All Teams", cache.teams, t => t.id, t => `${t.name} (${worldNameById(t.world_id)})`);
+}
+
+function filterItems(searchId, worldId, teamId, statusVal = "") {
+  const q = (document.getElementById(searchId)?.value || "").trim().toLowerCase();
+  return cache.images.filter(b => {
+    if (worldId && b.world_id !== worldId) return false;
+    if (teamId && b.team_id !== teamId) return false;
+    if (statusVal && b.status !== statusVal) return false;
+    if (!q) return true;
+    return (
+      b.name.toLowerCase().includes(q) ||
+      b.world_slug.toLowerCase().includes(q) ||
+      b.team_name.toLowerCase().includes(q) ||
+      b.host_name.toLowerCase().includes(q) ||
+      b.host_url.toLowerCase().includes(q) ||
+      (b.kind || "").toLowerCase().includes(q)
+    );
+  });
+}
+
+function renderPager(elId, total, page, setPageFn) {
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const cur = Math.min(page, pages);
+  const start = total ? (cur - 1) * PAGE_SIZE + 1 : 0;
+  const end = Math.min(cur * PAGE_SIZE, total);
+  document.getElementById(elId).innerHTML = `
+    <span>${start}–${end} of ${total}</span>
+    <div class="actions">
+      <button class="btn-sm" ${cur <= 1 ? "disabled" : ""} onclick="${setPageFn}(${cur - 1})">Prev</button>
+      <span>${cur} / ${pages}</span>
+      <button class="btn-sm" ${cur >= pages ? "disabled" : ""} onclick="${setPageFn}(${cur + 1})">Next</button>
+    </div>
+  `;
+  return { cur, sliceStart: (cur - 1) * PAGE_SIZE, sliceEnd: cur * PAGE_SIZE };
+}
+
+function setCPage(p) { cPage = p; renderContainersTable(); }
+function setIPage(p) { iPage = p; renderImagesTable(); }
+
+function renderMenuCounts() {
+  const running = cache.images.filter(i => ["running", "starting", "restarting"].includes(i.status)).length;
+  const runningWeb = cache.images.filter(i => isWebKind(i.kind) && i.status === "running").length;
+  document.getElementById("pillContainers").textContent = `${running}/${cache.images.length}`;
+  const webPill = document.getElementById("pillWebapps");
+  webPill.textContent = runningWeb;
+  webPill.classList.toggle("live", runningWeb > 0);
+  document.getElementById("pillImages").textContent = cache.images.length;
+  document.getElementById("pillHosts").textContent = cache.hosts.length;
+  document.getElementById("pillTeams").textContent = cache.teams.length;
+  document.getElementById("pillWorlds").textContent = cache.worlds.length;
+}
+
+function selectPod(id) {
+  selectedImageId = id;
+  renderContainersTable();
+  refreshLogs();
+}
+
+function kindBadge(kind) {
+  const k = kind || "bot";
+  return `<span class="badge kind-${k}">${k}</span>`;
+}
+
+function renderContainersTable() {
+  const tbody = document.getElementById("containersTbody");
+  const filtered = filterItems(
+    "cSearch",
+    document.getElementById("cWorldFilter")?.value || "",
+    document.getElementById("cTeamFilter")?.value || "",
+    document.getElementById("cStatusFilter")?.value || ""
+  );
+  const pg = renderPager("containersPager", filtered.length, cPage, "setCPage");
+  cPage = pg.cur;
+  const pageItems = filtered.slice(pg.sliceStart, pg.sliceEnd);
+
+  if (!pageItems.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="sub">No containers</td></tr>';
+    return;
+  }
+  if (!selectedImageId || !cache.images.some(i => i.id === selectedImageId)) {
+    const firstActive = cache.images.find(i => ["running", "starting", "restarting"].includes(i.status));
+    selectedImageId = firstActive ? firstActive.id : cache.images[0].id;
+  }
+
+  tbody.innerHTML = pageItems.map(b => {
+    const isActive = ["running", "starting", "restarting"].includes(b.status);
+    const otherRunning = cache.images.find(
+      x => x.world_id === b.world_id && (x.kind || "bot") === (b.kind || "bot") && x.id !== b.id && ["running", "starting", "restarting"].includes(x.status)
+    );
+    let outputCell = `<code>${b.log_dir}/runtime.log</code>`;
+    if (b.kind === "bot") outputCell = `<code>${b.current_log_file}</code>`;
+    else if (isWebKind(b.kind)) outputCell = `<code>:${b.dashboard_port}</code><div class="sub"><code>${b.log_dir}/runtime.log</code></div>`;
+    else if (b.kind === "scheduler") outputCell = `<code>${imageNameById(b.target_image_id) || "—"}</code><div class="sub"><code>${b.log_dir}/runtime.log</code></div>`;
+
+    return `
+      <tr class="selectable ${b.id === selectedImageId ? "selected-row" : ""}" onclick="selectPod('${b.id}')">
+        <td>
+          <strong>${b.name}</strong>
+          <div class="sub">${kindBadge(b.kind)}</div>
+        </td>
+        <td><code>${b.world_slug}</code></td>
+        <td>${b.team_name}</td>
+        <td>
+          <b>${b.host_name}</b>
+          <div class="sub">${b.host_url}</div>
+        </td>
+        <td>
+          ${b.pending_restart ? '<span class="badge st-pending">restart required</span> ' : ""}
+          <span class="badge st-${b.status}">${b.status}</span>
+          ${b.last_error ? `<div class="err-text">${b.last_error}</div>` : ""}
+        </td>
+        <td class="sub">
+          ${b.active_runner || b.runner_mode}
+          ${b.pid ? `PID=${b.pid}` : ""} ${b.container_id ? `CID=${b.container_id}` : ""}
+          <div>Restarts: ${b.restarts}</div>
+        </td>
+        <td>${outputCell}</td>
+        <td onclick="event.stopPropagation()">
+          <div class="actions">
+            <button class="btn-sm btn-green" ${isActive || otherRunning ? "disabled" : ""} onclick="containerAction('${b.id}', 'start')">Start</button>
+            <button class="btn-sm btn-yellow" ${!isActive ? "disabled" : ""} onclick="containerAction('${b.id}', 'restart')">Restart</button>
+            <button class="btn-sm btn-red" ${!isActive ? "disabled" : ""} onclick="containerAction('${b.id}', 'stop')">Stop</button>
+            ${isWebKind(b.kind) && b.status === "running" ? `<button class="btn-sm btn-cyan" onclick="openWebappFor('${b.id}')">Open</button>` : ""}
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function openWebappFor(id) {
+  selectedWebappId = id;
+  switchPage("webapps");
+}
+
+function onWebappSelect(id) {
+  selectedWebappId = id;
+  renderWebappView(true);
+}
+
+function reloadWebappFrame() {
+  const frame = document.getElementById("dashFrame");
+  if (frame.src) frame.src = frame.src;
+}
+
+function renderWebappView(forceReload = false) {
+  const runningWeb = cache.images.filter(i => isWebKind(i.kind) && i.status === "running");
+  const sel = document.getElementById("dashContainerSelect");
+  const empty = document.getElementById("dashEmpty");
+  const wrap = document.getElementById("dashFrameWrap");
+  const frame = document.getElementById("dashFrame");
+  const openLink = document.getElementById("dashOpenLink");
+
+  if (!runningWeb.length) {
+    sel.innerHTML = '<option value="">No active Web Views</option>';
+    empty.style.display = "block";
+    wrap.style.display = "none";
+    openLink.style.display = "none";
+    frame.removeAttribute("src");
+    return;
+  }
+
+  if (!selectedWebappId || !runningWeb.some(d => d.id === selectedWebappId)) {
+    selectedWebappId = runningWeb[0].id;
+    forceReload = true;
+  }
+
+  sel.innerHTML = runningWeb.map(d =>
+    `<option value="${d.id}">[${d.kind.toUpperCase()}] ${d.name} — ${d.world_slug} / ${d.team_name} / ${d.host_name}</option>`
+  ).join("");
+  sel.value = selectedWebappId;
+
+  empty.style.display = "none";
+  wrap.style.display = "block";
+  const targetUrl = `/proxy/dashboard/${selectedWebappId}/`;
+  openLink.href = targetUrl;
+  openLink.style.display = "inline-block";
+  if (forceReload || !frame.getAttribute("src") || !frame.getAttribute("src").endsWith(targetUrl)) {
+    frame.src = targetUrl;
+  }
+}
+
+function renderImagesTable() {
+  const tbody = document.getElementById("imagesTbody");
+  const filtered = filterItems(
+    "iSearch",
+    document.getElementById("iWorldFilter")?.value || "",
+    document.getElementById("iTeamFilter")?.value || ""
+  );
+  const pg = renderPager("imagesPager", filtered.length, iPage, "setIPage");
+  iPage = pg.cur;
+  const pageItems = filtered.slice(pg.sliceStart, pg.sliceEnd);
+
+  if (!pageItems.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="sub">No images</td></tr>';
+    return;
+  }
+  tbody.innerHTML = pageItems.map(b => {
+    let params = b.runner_mode;
+    if (b.kind === "bot") params = `RPS: ${b.max_rps} | Round: ${b.round_id || "—"} | ${b.runner_mode}`;
+    else if (isWebKind(b.kind)) params = `Port: ${b.dashboard_port} | ${b.runner_mode}`;
+    else if (b.kind === "scheduler") params = `Target: ${imageNameById(b.target_image_id) || "—"} | ${b.runner_mode}`;
+
+    return `
+      <tr>
+        <td><strong>${b.name}</strong> ${kindBadge(b.kind)}</td>
+        <td><code>${b.world_slug}</code></td>
+        <td>${b.team_name}</td>
+        <td>
+          <b>${b.host_name}</b> (${b.host_url})
+          <div class="sub"><code>${b.token_masked || "—"}</code></div>
+        </td>
+        <td class="sub">${params}</td>
+        <td><code>${b.log_dir}</code></td>
+        <td>
+          <div class="actions">
+            <button class="btn-sm" onclick="openImageModal('${b.id}')">Edit</button>
+            <button class="btn-sm btn-red" onclick="deleteEntity('images', '${b.id}')">Delete</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+function renderHostsTable() {
+  const tbody = document.getElementById("hostsTbody");
+  if (!cache.hosts.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="sub">No hosts</td></tr>';
+    return;
+  }
+  tbody.innerHTML = cache.hosts.map(h => `
+    <tr>
+      <td><strong>${h.name}</strong></td>
+      <td>${worldNameById(h.world_id)}</td>
+      <td>${h.team_name}</td>
+      <td><code>${h.host_url}</code></td>
+      <td><code>${h.token_masked || "—"}</code></td>
+      <td>
+        <div class="actions">
+          <button class="btn-sm" onclick="openHostModal('${h.id}')">Edit</button>
+          <button class="btn-sm btn-red" onclick="deleteEntity('hosts', '${h.id}')">Delete</button>
+        </div>
+      </td>
+    </tr>
+  `).join("");
+}
+
+function renderTeamsTable() {
+  const tbody = document.getElementById("teamsTbody");
+  if (!cache.teams.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="sub">No teams</td></tr>';
+    return;
+  }
+  tbody.innerHTML = cache.teams.map(t => `
+    <tr>
+      <td><strong>${t.name}</strong></td>
+      <td>${worldNameById(t.world_id)}</td>
+      <td class="sub">${t.notes || "—"}</td>
+      <td>
+        <div class="actions">
+          <button class="btn-sm" onclick="openTeamModal('${t.id}')">Edit</button>
+          <button class="btn-sm btn-red" onclick="deleteEntity('teams', '${t.id}')">Delete</button>
+        </div>
+      </td>
+    </tr>
+  `).join("");
+}
+
+function renderWorldsTable() {
+  const tbody = document.getElementById("worldsTbody");
+  if (!cache.worlds.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="sub">No worlds</td></tr>';
+    return;
+  }
+  tbody.innerHTML = cache.worlds.map(w => `
+    <tr>
+      <td><code>${w.slug}</code></td>
+      <td><strong>${w.name}</strong></td>
+      <td><code>${w.script_path}</code></td>
+      <td>
+        <div class="actions">
+          <button class="btn-sm" onclick="openWorldModal('${w.id}')">Edit</button>
+          <button class="btn-sm btn-red" onclick="deleteEntity('worlds', '${w.id}')">Delete</button>
+        </div>
+      </td>
+    </tr>
+  `).join("");
+}
+
+function openWorldModal(wid) {
+  const w = wid ? cache.worlds.find(x => x.id === wid) : null;
+  document.getElementById("worldModalTitle").textContent = w ? `Edit World: ${w.name}` : "Create World";
+  document.getElementById("editWorldId").value = w ? w.id : "";
+  document.getElementById("worldSlug").value = w ? w.slug : "";
+  document.getElementById("worldName").value = w ? w.name : "";
+  document.getElementById("worldScript").value = w ? w.script_path : "";
+  openModal("worldModal");
+}
+
+function openTeamModal(tid) {
+  const wSel = document.getElementById("teamWorldSelect");
+  wSel.innerHTML = cache.worlds.map(w => `<option value="${w.id}">${w.name}</option>`).join("");
+  const t = tid ? cache.teams.find(x => x.id === tid) : null;
+  document.getElementById("teamModalTitle").textContent = t ? `Edit Team: ${t.name}` : "Create Team";
+  document.getElementById("editTeamId").value = t ? t.id : "";
+  if (t) {
+    wSel.value = t.world_id;
+    wSel.disabled = true;
+    document.getElementById("teamName").value = t.name;
+    document.getElementById("teamNotes").value = t.notes || "";
+  } else {
+    wSel.disabled = false;
+    document.getElementById("teamName").value = "";
+    document.getElementById("teamNotes").value = "";
+  }
+  openModal("teamModal");
+}
+
+function updateHostTeamSelect(preferredTeamId = "") {
+  const wid = document.getElementById("hostWorldSelect").value;
+  const tSel = document.getElementById("hostTeamSelect");
+  const teams = cache.teams.filter(t => t.world_id === wid);
+  tSel.innerHTML = teams.length
+    ? teams.map(t => `<option value="${t.id}">${t.name}</option>`).join("")
+    : '<option value="">No teams in world</option>';
+  if (preferredTeamId && teams.some(t => t.id === preferredTeamId)) {
+    tSel.value = preferredTeamId;
+  }
+}
+
+function openHostModal(hid) {
+  const wSel = document.getElementById("hostWorldSelect");
+  wSel.innerHTML = cache.worlds.map(w => `<option value="${w.id}">${w.name}</option>`).join("");
+  const h = hid ? cache.hosts.find(x => x.id === hid) : null;
+  document.getElementById("hostModalTitle").textContent = h ? `Edit Host: ${h.name}` : "Create Host";
+  document.getElementById("editHostId").value = h ? h.id : "";
+  if (h) {
+    wSel.value = h.world_id;
+    wSel.disabled = true;
+    updateHostTeamSelect(h.team_id);
+    document.getElementById("hostTeamSelect").disabled = true;
+    document.getElementById("hostName").value = h.name;
+    document.getElementById("hostUrl").value = h.host_url;
+    document.getElementById("hostToken").value = "";
+  } else {
+    wSel.disabled = false;
+    document.getElementById("hostTeamSelect").disabled = false;
+    updateHostTeamSelect();
+    document.getElementById("hostName").value = "";
+    document.getElementById("hostUrl").value = "";
+    document.getElementById("hostToken").value = "";
+  }
+  openModal("hostModal");
+}
+
+function onImageKindChange() {
+  const kind = document.getElementById("imageKind").value;
+  const wid = document.getElementById("imageWorldSelect").value;
+  const w = cache.worlds.find(x => x.id === wid);
+  const isBot = kind === "bot";
+  const isWeb = isWebKind(kind);
+  const isSched = kind === "scheduler";
+  document.getElementById("imageLogNameWrap").style.display = "block";
+  document.getElementById("botOnlyOpts").style.display = isBot ? "block" : "none";
+  document.getElementById("imageDashPortWrap").style.display = isWeb ? "block" : "none";
+  if (isWeb && !document.getElementById("editImageId").value) {
+    document.getElementById("imageDashPort").value = kind === "visualizer" ? "8092" : "8091";
+  }
+  document.getElementById("imageTargetWrap").style.display = isSched ? "block" : "none";
+  document.getElementById("snake3dOpts").style.display = (isBot && w && w.slug === "snake3d") ? "block" : "none";
+}
+
+function updateImageTargetSelect(preferredTargetId = "") {
+  const wid = document.getElementById("imageWorldSelect").value;
+  const sel = document.getElementById("imageTargetSelect");
+  const bots = cache.images.filter(i => i.world_id === wid && (i.kind || "bot") === "bot");
+  sel.innerHTML = bots.length
+    ? bots.map(b => `<option value="${b.id}">${b.name} (${b.team_name} / ${b.host_name})</option>`).join("")
+    : '<option value="">No bot images in world</option>';
+  if (preferredTargetId && bots.some(b => b.id === preferredTargetId)) {
+    sel.value = preferredTargetId;
+  }
+}
+
+function onImageWorldChange(preferredTeamId = "", preferredHostId = "", preferredTargetId = "") {
+  onImageKindChange();
+  const wid = document.getElementById("imageWorldSelect").value;
+  const tSel = document.getElementById("imageTeamSelect");
+  const teams = cache.teams.filter(t => t.world_id === wid);
+  tSel.innerHTML = teams.length
+    ? teams.map(t => `<option value="${t.id}">${t.name}</option>`).join("")
+    : '<option value="">No teams in world</option>';
+  if (preferredTeamId && teams.some(t => t.id === preferredTeamId)) {
+    tSel.value = preferredTeamId;
+  }
+  updateImageHostSelect(preferredHostId);
+  updateImageTargetSelect(preferredTargetId);
+}
+
+function updateImageHostSelect(preferredHostId = "") {
+  const wid = document.getElementById("imageWorldSelect").value;
+  const tid = document.getElementById("imageTeamSelect").value;
+  const hSel = document.getElementById("imageHostSelect");
+  const hosts = cache.hosts.filter(h => h.world_id === wid && h.team_id === tid);
+  hSel.innerHTML = hosts.length
+    ? hosts.map(h => `<option value="${h.id}">${h.name} (${h.host_url})</option>`).join("")
+    : '<option value="">No hosts for team</option>';
+  if (preferredHostId && hosts.some(h => h.id === preferredHostId)) {
+    hSel.value = preferredHostId;
+  }
+}
+
+function openImageModal(iid) {
+  const wSel = document.getElementById("imageWorldSelect");
+  wSel.innerHTML = cache.worlds.map(w => `<option value="${w.id}">${w.name}</option>`).join("");
+
+  const b = iid ? cache.images.find(x => x.id === iid) : null;
+  if (b) {
+    document.getElementById("imageModalTitle").textContent = `Edit Image: ${b.name}`;
+    document.getElementById("editImageId").value = b.id;
+    document.getElementById("imageName").value = b.name;
+    document.getElementById("imageKind").value = b.kind || "bot";
+    document.getElementById("imageEntrypoint").value = b.entrypoint || "";
+    document.getElementById("imageDashPort").value = b.dashboard_port || 8091;
+    document.getElementById("imageLogName").value = b.log_name || "";
+    wSel.value = b.world_id;
+    wSel.disabled = true;
+    onImageWorldChange(b.team_id, b.host_id, b.target_image_id || "");
+    document.getElementById("imageRoundId").value = b.round_id || "";
+    document.getElementById("imageMaxRps").value = b.max_rps;
+    document.getElementById("imageRestartPolicy").value = b.restart_policy;
+    document.getElementById("imageRunnerMode").value = b.runner_mode;
+    document.getElementById("imageCollectSusp").checked = !!b.collect_suspicious;
+    document.getElementById("imageSuspRadius").value = b.suspicious_radius;
+    document.getElementById("imageExtraArgs").value = b.extra_args || "";
+    const isRunning = ["running", "starting", "restarting"].includes(b.status);
+    document.getElementById("imageSaveRestartBtn").style.display = isRunning ? "inline-block" : "none";
+  } else {
+    document.getElementById("imageModalTitle").textContent = "Create Image";
+    document.getElementById("editImageId").value = "";
+    document.getElementById("imageName").value = "";
+    document.getElementById("imageKind").value = "bot";
+    document.getElementById("imageEntrypoint").value = "";
+    document.getElementById("imageDashPort").value = "8091";
+    document.getElementById("imageLogName").value = "";
+    wSel.disabled = false;
+    onImageWorldChange();
+    document.getElementById("imageRoundId").value = "";
+    document.getElementById("imageMaxRps").value = "2.5";
+    document.getElementById("imageRestartPolicy").value = "on-failure";
+    document.getElementById("imageRunnerMode").value = "auto";
+    document.getElementById("imageCollectSusp").checked = false;
+    document.getElementById("imageSuspRadius").value = "12";
+    document.getElementById("imageExtraArgs").value = "";
+    document.getElementById("imageSaveRestartBtn").style.display = "none";
+  }
+  openModal("imageModal");
+}
+
+async function submitWorld(e) {
+  e.preventDefault();
+  const editId = document.getElementById("editWorldId").value;
+  const payload = {
+    slug: document.getElementById("worldSlug").value,
+    name: document.getElementById("worldName").value,
+    script_path: document.getElementById("worldScript").value,
+  };
+  if (editId) {
+    await api(`/api/worlds/${editId}`, { method: "PATCH", body: JSON.stringify(payload) });
+  } else {
+    await api("/api/worlds", { method: "POST", body: JSON.stringify(payload) });
+  }
+  closeModal("worldModal");
+  await refreshAll();
+}
+
+async function submitTeam(e) {
+  e.preventDefault();
+  const editId = document.getElementById("editTeamId").value;
+  const payload = {
+    world_id: document.getElementById("teamWorldSelect").value,
+    name: document.getElementById("teamName").value,
+    notes: document.getElementById("teamNotes").value,
+  };
+  if (editId) {
+    await api(`/api/teams/${editId}`, { method: "PATCH", body: JSON.stringify(payload) });
+  } else {
+    await api("/api/teams", { method: "POST", body: JSON.stringify(payload) });
+  }
+  closeModal("teamModal");
+  await refreshAll();
+}
+
+async function submitHost(e) {
+  e.preventDefault();
+  const editId = document.getElementById("editHostId").value;
+  const payload = {
+    world_id: document.getElementById("hostWorldSelect").value,
+    team_id: document.getElementById("hostTeamSelect").value,
+    name: document.getElementById("hostName").value,
+    host_url: document.getElementById("hostUrl").value,
+    token: document.getElementById("hostToken").value,
+  };
+  if (editId) {
+    await api(`/api/hosts/${editId}`, { method: "PATCH", body: JSON.stringify(payload) });
+  } else {
+    await api("/api/hosts", { method: "POST", body: JSON.stringify(payload) });
+  }
+  closeModal("hostModal");
+  await refreshAll();
+}
+
+async function submitImage(e, andRestart) {
+  if (e && e.preventDefault) e.preventDefault();
+  const editId = document.getElementById("editImageId").value;
+  const payload = {
+    world_id: document.getElementById("imageWorldSelect").value,
+    team_id: document.getElementById("imageTeamSelect").value,
+    host_id: document.getElementById("imageHostSelect").value,
+    name: document.getElementById("imageName").value,
+    kind: document.getElementById("imageKind").value,
+    entrypoint: document.getElementById("imageEntrypoint").value,
+    dashboard_port: parseInt(document.getElementById("imageDashPort").value || "8091", 10),
+    target_image_id: document.getElementById("imageTargetSelect").value,
+    log_name: document.getElementById("imageLogName").value,
+    round_id: document.getElementById("imageRoundId").value,
+    max_rps: parseFloat(document.getElementById("imageMaxRps").value || "2.5"),
+    restart_policy: document.getElementById("imageRestartPolicy").value,
+    runner_mode: document.getElementById("imageRunnerMode").value,
+    collect_suspicious: document.getElementById("imageCollectSusp").checked,
+    suspicious_radius: parseInt(document.getElementById("imageSuspRadius").value || "12", 10),
+    extra_args: document.getElementById("imageExtraArgs").value,
+  };
+  if (editId) {
+    await api(`/api/images/${editId}`, { method: "PATCH", body: JSON.stringify(payload) });
+    if (andRestart) {
+      await api(`/api/images/${editId}/restart`, { method: "POST" });
+    }
+    selectedImageId = editId;
+  } else {
+    const { image } = await api("/api/images", { method: "POST", body: JSON.stringify(payload) });
+    selectedImageId = image.id;
+  }
+  closeModal("imageModal");
+  await refreshAll();
+}
+
+async function containerAction(id, action) {
+  selectedImageId = id;
+  await api(`/api/images/${id}/${action}`, { method: "POST" });
+  await refreshAll();
+  await refreshLogs();
+}
+
+async function deleteEntity(resource, id) {
+  await api(`/api/${resource}/${id}`, { method: "DELETE" });
+  await refreshAll();
+}
+
+async function refreshLogs() {
+  if (!selectedImageId) return;
+  try {
+    const data = await api(`/api/images/${selectedImageId}/logs?tail=200`);
+    const img = cache.images.find(b => b.id === selectedImageId);
+    document.getElementById("logTitle").textContent = img ? `— ${img.name}` : "";
+    const el = document.getElementById("logs");
+    el.textContent = data.lines.join("\n");
+    el.scrollTop = el.scrollHeight;
+  } catch (_) {}
+}
+
+async function copyLogs(lastN, btn) {
+  if (!selectedImageId) return;
+  try {
+    const tail = lastN > 0 ? lastN : 600;
+    const data = await api(`/api/images/${selectedImageId}/logs?tail=${tail}`);
+    const lines = lastN > 0 ? data.lines.slice(-lastN) : data.lines;
+    const text = lines.join("\n");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    if (btn) {
+      const orig = btn.textContent;
+      btn.textContent = "Copied";
+      setTimeout(() => { btn.textContent = orig; }, 1200);
+    }
+  } catch (e) {
+    showError(String(e));
+  }
+}
+
+loadMeta();
+refreshAll();
+setInterval(() => { refreshAll(); refreshLogs(); }, 1800);
+</script>
+</body>
+</html>

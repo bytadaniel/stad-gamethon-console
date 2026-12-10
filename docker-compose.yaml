@@ -1,0 +1,60 @@
+services:
+  bot-image:
+    image: datsescape-bot:local
+    build:
+      context: .
+      dockerfile: bots/Dockerfile
+    profiles: ["build-only"]
+
+  dashboard-image:
+    image: datsescape-dashboard:local
+    build:
+      context: .
+      dockerfile: dashboards/Dockerfile
+    profiles: ["build-only"]
+
+  round-runner-image:
+    image: datsescape-round-runner:local
+    build:
+      context: .
+      dockerfile: round_runners/Dockerfile
+    profiles: ["build-only"]
+
+  visualizer-image:
+    image: datsescape-visualizer:local
+    build:
+      context: .
+      dockerfile: visualizers/Dockerfile
+    profiles: ["build-only"]
+
+  console:
+    container_name: datsescape-console
+    image: datsescape-console:local
+    build:
+      context: .
+      dockerfile: core/Dockerfile
+    restart: unless-stopped
+    environment:
+      BOT_CONSOLE_BIND: 0.0.0.0
+      BOT_CONSOLE_PORT: ${BOT_CONSOLE_PORT:-8090}
+      BOT_CONSOLE_LOCAL_URL: ${BOT_CONSOLE_LOCAL_URL:-http://host.docker.internal:8081}
+      BOT_CONSOLE_TEST_URL: ${BOT_CONSOLE_TEST_URL:-https://games.datsteam.dev}
+      BOT_CONSOLE_PROD_URL: ${BOT_CONSOLE_PROD_URL:-https://games.datsteam.dev}
+      BOT_CONSOLE_DB_FILE: /app/data/${CONSOLE_DB_FILE:-console.db}
+      BOT_CONSOLE_VOLUMES_FROM: datsescape-console
+      BOT_CONSOLE_DOCKER_NETWORK: datsescape-console-net
+      BOT_CONSOLE_KEEP_CONTAINERS: "1"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${BOT_CONSOLE_BIND_ADDRESS:-127.0.0.1}:${BOT_CONSOLE_PORT:-8090}:8090"
+    volumes:
+      - ${CONSOLE_DATA_DIR:-./data}:/app/data
+      - ${CONSOLE_LOGS_DIR:-./logs}:/app/logs
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - console-net
+
+networks:
+  console-net:
+    name: datsescape-console-net

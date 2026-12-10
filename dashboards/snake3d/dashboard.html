@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Snake3D Dashboard</title>
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --panel: #161c24;
+      --border: #262f3b;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #2563eb;
+      --green: #16a34a;
+      --yellow: #ca8a04;
+      --red: #dc2626;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 18px 22px;
+    }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 16px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .head h1 { margin: 0; font-size: 18px; font-weight: 600; }
+    .sub { font-size: 12px; color: var(--muted); }
+    button, select {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: #1f2733;
+      color: var(--text);
+      border-radius: 5px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .refresh-ctrl {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(180px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 900px) { .kpis { grid-template-columns: 1fr 1fr; } }
+    .kpi {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 14px;
+    }
+    .kpi-label { font-size: 11px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
+    .kpi-val { font-size: 20px; font-weight: 700; margin: 6px 0 3px; }
+    .grid2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 14px; margin-bottom: 16px; }
+    @media (max-width: 960px) { .grid2 { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      margin-bottom: 16px;
+    }
+    .panel-title {
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      border-bottom: 1px solid var(--border);
+      background: rgba(0,0,0,0.16);
+    }
+    .scroll { max-height: 320px; overflow-y: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); }
+    th { font-size: 11px; text-transform: uppercase; color: var(--muted); background: #12171e; position: sticky; top: 0; }
+    tr.us { background: rgba(37,99,235,0.16); }
+    .badge {
+      display: inline-block; padding: 2px 7px; border-radius: 10px; font-size: 10px; font-weight: 600; text-transform: uppercase;
+    }
+    .b-active { background: rgba(22,163,74,0.2); color: #4ade80; }
+    .b-idle { background: rgba(139,148,158,0.2); color: var(--muted); }
+    .err { color: #f87171; font-size: 12px; margin-bottom: 12px; }
+  </style>
+</head>
+<body>
+  <div class="head">
+    <div>
+      <h1>Snake3D Dashboard</h1>
+      <div class="sub" id="metaLine">Loading...</div>
+    </div>
+    <div class="refresh-ctrl">
+      <span class="sub">Refresh in</span>
+      <select id="refreshInterval" onchange="setRefreshInterval(this.value)">
+        <option value="0">Off</option>
+        <option value="2000">2s</option>
+        <option value="5000" selected>5s</option>
+        <option value="10000">10s</option>
+        <option value="30000">30s</option>
+        <option value="60000">60s</option>
+      </select>
+      <button onclick="loadOverview(true)">Refresh</button>
+    </div>
+  </div>
+
+  <div id="errBox" class="err"></div>
+
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-label">Active Round</div>
+      <div class="kpi-val" id="kpiActiveRound">—</div>
+      <div class="sub" id="kpiActiveEnd">—</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Next Round</div>
+      <div class="kpi-val" id="kpiNextRound">—</div>
+      <div class="sub" id="kpiNextStart">—</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Team Rank</div>
+      <div class="kpi-val" id="kpiRank">—</div>
+      <div class="sub" id="kpiScore">—</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Players</div>
+      <div class="kpi-val" id="kpiPlayers">—</div>
+      <div class="sub" id="kpiEvent">—</div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="panel">
+      <div class="panel-title">Total Leaderboard</div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>#</th><th>Player</th><th>Score</th><th>Attempts</th></tr></thead>
+          <tbody id="leaderTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Rounds Schedule</div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Round</th><th>Status</th><th>Start</th><th>End</th></tr></thead>
+          <tbody id="roundsTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="panel">
+      <div class="panel-title">Recent Realms</div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Realm</th><th>Started</th><th>Top Players</th></tr></thead>
+          <tbody id="realmsTbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-title">Player Logs</div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Time</th><th>Message</th></tr></thead>
+          <tbody id="logsTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+<script>
+function fmtSec(sec) {
+  if (sec === null || sec === undefined) return "—";
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0 ? `${h}h ${m}m ${r}s` : `${m}m ${r}s`;
+}
+
+async function loadOverview(force = false) {
+  try {
+    const res = await fetch(`api/overview${force ? "?force=1" : ""}`);
+    const d = await res.json();
+    document.getElementById("metaLine").textContent =
+      `Host: ${d.host_url}${d.team_name ? ` | Team: ${d.team_name}` : ""} | Updated: ${d.fetched_at}`;
+
+    const errs = Object.entries(d.errors || {}).map(([k, v]) => `${k}: ${v}`).join(" | ");
+    document.getElementById("errBox").textContent = errs;
+
+    const rInfo = d.rounds || {};
+    const ar = rInfo.active_round;
+    const nr = rInfo.next_round;
+    document.getElementById("kpiActiveRound").textContent = ar ? ar.name : "None";
+    document.getElementById("kpiActiveEnd").textContent = ar ? `Ends in ${fmtSec(ar.seconds_to_end)}` : "No active round";
+    document.getElementById("kpiNextRound").textContent = nr ? nr.name : "None";
+    document.getElementById("kpiNextStart").textContent = nr ? `Starts in ${fmtSec(nr.seconds_to_start)}` : "No scheduled round";
+
+    const st = d.stats || {};
+    const us = st.our_total;
+    document.getElementById("kpiRank").textContent = us ? `#${us.rank}` : "—";
+    document.getElementById("kpiScore").textContent = us ? `Score: ${us.score} (Attempts: ${us.attempt})` : (d.team_name || "Team not matched");
+    document.getElementById("kpiPlayers").textContent = st.total_players_count ?? 0;
+    document.getElementById("kpiEvent").textContent = rInfo.event_id ? `Event ${rInfo.event_id}` : "—";
+
+    const lb = st.leaderboard || [];
+    document.getElementById("leaderTbody").innerHTML = lb.length
+      ? lb.map(p => `<tr class="${p.is_us ? "us" : ""}"><td>${p.rank}</td><td><b>${p.player}</b></td><td>${p.score}</td><td>${p.attempt}</td></tr>`).join("")
+      : '<tr><td colspan="4" class="sub">No data</td></tr>';
+
+    const rs = rInfo.rounds || [];
+    document.getElementById("roundsTbody").innerHTML = rs.length
+      ? rs.map(r => `<tr><td><b>${r.name}</b></td><td><span class="badge ${r.is_active ? "b-active" : "b-idle"}">${r.status || (r.is_active ? "active" : "pending")}</span></td><td>${r.startAt}</td><td>${r.endAt}</td></tr>`).join("")
+      : '<tr><td colspan="4" class="sub">No rounds</td></tr>';
+
+    const realms = st.realms || [];
+    document.getElementById("realmsTbody").innerHTML = realms.length
+      ? realms.map(rm => {
+          const top = (rm.players || []).slice(0, 3).map(p => `#${p.rank} ${p.player} (${p.score})`).join(", ");
+          return `<tr><td><code>${rm.realm}</code></td><td>${rm.startedAt}</td><td>${top || "—"}</td></tr>`;
+        }).join("")
+      : '<tr><td colspan="3" class="sub">No realms</td></tr>';
+
+    const logs = (d.logs || []).slice().reverse();
+    document.getElementById("logsTbody").innerHTML = logs.length
+      ? logs.map(l => `<tr><td><code>${l.time || ""}</code></td><td>${l.message || ""}</td></tr>`).join("")
+      : `<tr><td colspan="2" class="sub">${d.logs_note || "No logs"}</td></tr>`;
+  } catch (e) {
+    document.getElementById("errBox").textContent = String(e);
+  }
+}
+
+let refreshTimer = null;
+
+function setRefreshInterval(msStr) {
+  const ms = parseInt(msStr, 10) || 0;
+  try { localStorage.setItem("snake3d_dash_refresh_ms", String(ms)); } catch (_) {}
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+  if (ms > 0) {
+    refreshTimer = setInterval(() => loadOverview(false), ms);
+  }
+}
+
+(function initRefresh() {
+  let saved = "5000";
+  try { saved = localStorage.getItem("snake3d_dash_refresh_ms") || "5000"; } catch (_) {}
+  const sel = document.getElementById("refreshInterval");
+  if ([...sel.options].some(o => o.value === saved)) sel.value = saved;
+  setRefreshInterval(sel.value);
+})();
+
+loadOverview();
+</script>
+</body>
+</html>

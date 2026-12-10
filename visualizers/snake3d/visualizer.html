@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Snake3D Visualizer</title>
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --panel: #161c24;
+      --card: #0e1319;
+      --border: #262f3b;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #2563eb;
+      --green: #16a34a;
+      --red: #dc2626;
+      --yellow: #ca8a04;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .topbar {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+    select, button, input[type="range"] {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 5px;
+      padding: 5px 10px;
+      font-size: 12px;
+    }
+    button { cursor: pointer; font-weight: 500; }
+    button:hover { border-color: #4b5563; }
+    .mode-btn.active-live { background: var(--green); border-color: var(--green); color: #fff; }
+    .mode-btn.active-tl { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .timeline-bar {
+      background: #11161d;
+      border-bottom: 1px solid var(--border);
+      padding: 8px 16px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .timeline-bar input[type="range"] { flex: 1; padding: 0; }
+    .main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 320px;
+      min-height: 0;
+    }
+    @media (max-width: 900px) {
+      .main { grid-template-columns: 1fr; grid-template-rows: 1fr 240px; }
+    }
+    .canvas-wrap { position: relative; background: #070a0e; overflow: hidden; }
+    canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    .sidebar {
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      padding: 14px;
+      overflow-y: auto;
+      font-size: 12px;
+    }
+    .stat-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .stat-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 8px 10px;
+    }
+    .stat-label { font-size: 10px; text-transform: uppercase; color: var(--muted); }
+    .stat-val { font-size: 16px; font-weight: 700; margin-top: 2px; }
+    h3 { margin: 12px 0 8px; font-size: 12px; text-transform: uppercase; color: var(--muted); }
+    .snake-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 8px 10px;
+      margin-bottom: 8px;
+    }
+    .badge {
+      display: inline-block; padding: 1px 6px; border-radius: 10px; font-size: 10px; font-weight: 600; text-transform: uppercase;
+    }
+    .b-alive { background: rgba(22,163,74,0.2); color: #4ade80; }
+    .b-dead { background: rgba(220,38,38,0.2); color: #f87171; }
+    .sub { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <strong>Snake3D Visualizer</strong>
+    <select id="fileSelect" style="min-width:280px" onchange="onFileChange(this.value)"></select>
+    <button onclick="loadFiles(true)">Refresh Files</button>
+    <div style="display:flex; gap:4px;">
+      <button class="mode-btn active-live" id="btnLive" onclick="setMode('live')">LIVE</button>
+      <button class="mode-btn" id="btnTimeline" onclick="setMode('timeline')">TIMELINE</button>
+    </div>
+    <button onclick="resetCamera()">Reset View</button>
+    <span class="sub" id="statusText"></span>
+  </div>
+
+  <div class="timeline-bar" id="timelineBar" style="display:none">
+    <button onclick="stepFrame(-999999)">|&lt;</button>
+    <button onclick="stepFrame(-1)">&lt;</button>
+    <button id="btnPlay" onclick="togglePlay()">Play</button>
+    <button onclick="stepFrame(1)">&gt;</button>
+    <button onclick="stepFrame(999999)">&gt;|</button>
+    <input type="range" id="scrubber" min="0" max="0" value="0" oninput="onScrub(this.value)" />
+    <span id="frameCounter" style="min-width:75px; text-align:right;">0 / 0</span>
+    <select id="playSpeed" style="width:auto">
+      <option value="500">1x</option>
+      <option value="250">2x</option>
+      <option value="100">5x</option>
+    </select>
+  </div>
+
+  <div class="main">
+    <div class="canvas-wrap">
+      <canvas id="view3d"></canvas>
+    </div>
+    <div class="sidebar">
+      <div class="stat-grid">
+        <div class="stat-box"><div class="stat-label">Turn</div><div class="stat-val" id="valTurn">—</div></div>
+        <div class="stat-box"><div class="stat-label">Points</div><div class="stat-val" id="valPoints">—</div></div>
+        <div class="stat-box"><div class="stat-label">Enemies</div><div class="stat-val" id="valEnemies">—</div></div>
+        <div class="stat-box"><div class="stat-label">Food</div><div class="stat-val" id="valFood">—</div></div>
+      </div>
+      <h3>Snakes</h3>
+      <div id="snakesList"></div>
+      <h3>Errors</h3>
+      <div id="errorsBox" class="sub">None</div>
+    </div>
+  </div>
+
+<script>
+let mode = "live";
+let selectedFile = "";
+let curIndex = 0;
+let totalFrames = 0;
+let curFrame = null;
+let playing = false;
+let playTimer = null;
+
+// 3D Orbit Camera
+let cam = { yaw: 0.75, pitch: 0.55, zoom: 1.0, panX: 0, panY: 0 };
+let drag = null;
+
+const canvas = document.getElementById("view3d");
+const ctx = canvas.getContext("2d");
+
+function resizeCanvas() {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  canvas.width = Math.max(200, Math.floor(rect.width * devicePixelRatio));
+  canvas.height = Math.max(200, Math.floor(rect.height * devicePixelRatio));
+  drawScene();
+}
+window.addEventListener("resize", resizeCanvas);
+
+canvas.addEventListener("mousedown", e => {
+  drag = { x: e.clientX, y: e.clientY, pan: e.shiftKey || e.button === 2 };
+});
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+window.addEventListener("mouseup", () => { drag = null; });
+window.addEventListener("mousemove", e => {
+  if (!drag) return;
+  const dx = e.clientX - drag.x;
+  const dy = e.clientY - drag.y;
+  drag.x = e.clientX;
+  drag.y = e.clientY;
+  if (drag.pan) {
+    cam.panX += dx;
+    cam.panY += dy;
+  } else {
+    cam.yaw += dx * 0.008;
+    cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.008));
+  }
+  drawScene();
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const factor = e.deltaY < 0 ? 1.1 : 0.9;
+  cam.zoom = Math.max(0.2, Math.min(8.0, cam.zoom * factor));
+  drawScene();
+}, { passive: false });
+
+function resetCamera() {
+  cam = { yaw: 0.75, pitch: 0.55, zoom: 1.0, panX: 0, panY: 0 };
+  drawScene();
+}
+
+function setMode(next) {
+  mode = next;
+  playing = false;
+  if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  document.getElementById("btnPlay").textContent = "Play";
+  document.getElementById("btnLive").className = "mode-btn" + (mode === "live" ? " active-live" : "");
+  document.getElementById("btnTimeline").className = "mode-btn" + (mode === "timeline" ? " active-tl" : "");
+  document.getElementById("timelineBar").style.display = mode === "timeline" ? "flex" : "none";
+  fetchFrame(mode === "live" ? -1 : curIndex);
+}
+
+function togglePlay() {
+  if (mode !== "timeline") return;
+  playing = !playing;
+  document.getElementById("btnPlay").textContent = playing ? "Pause" : "Play";
+  if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  if (playing) {
+    const ms = parseInt(document.getElementById("playSpeed").value || "500", 10);
+    playTimer = setInterval(() => {
+      if (curIndex + 1 >= totalFrames) {
+        playing = false;
+        document.getElementById("btnPlay").textContent = "Play";
+        clearInterval(playTimer);
+        playTimer = null;
+        return;
+      }
+      stepFrame(1);
+    }, ms);
+  }
+}
+
+function stepFrame(delta) {
+  if (!totalFrames) return;
+  const target = Math.max(0, Math.min(totalFrames - 1, curIndex + delta));
+  fetchFrame(target);
+}
+
+function onScrub(val) {
+  fetchFrame(parseInt(val, 10));
+}
+
+function onFileChange(path) {
+  selectedFile = path;
+  curIndex = 0;
+  fetchFrame(mode === "live" ? -1 : 0);
+}
+
+async function loadFiles(keepSelection = false) {
+  const res = await fetch("api/files");
+  const data = await res.json();
+  const files = data.files || [];
+  const sel = document.getElementById("fileSelect");
+  if (!files.length) {
+    sel.innerHTML = '<option value="">No .jsonl files</option>';
+    selectedFile = "";
+    return;
+  }
+  const prev = selectedFile;
+  sel.innerHTML = files.map(f =>
+    `<option value="${f.path}">${f.label} (${Math.round(f.size_bytes / 1024)} KB)</option>`
+  ).join("");
+  if (keepSelection && prev && files.some(f => f.path === prev)) {
+    sel.value = prev;
+  } else {
+    selectedFile = files[0].path;
+    sel.value = selectedFile;
+    fetchFrame(mode === "live" ? -1 : 0);
+  }
+}
+
+async function fetchFrame(index) {
+  if (!selectedFile) return;
+  try {
+    const res = await fetch(`api/frame?file=${encodeURIComponent(selectedFile)}&index=${index}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    totalFrames = data.total_frames || 0;
+    curIndex = data.index || 0;
+    curFrame = data.frame;
+    document.getElementById("scrubber").max = Math.max(0, totalFrames - 1);
+    document.getElementById("scrubber").value = curIndex;
+    document.getElementById("frameCounter").textContent = `${totalFrames ? curIndex + 1 : 0} / ${totalFrames}`;
+    document.getElementById("statusText").textContent = mode.toUpperCase();
+    renderTelemetry();
+    drawScene();
+  } catch (_) {}
+}
+
+function renderTelemetry() {
+  const f = curFrame;
+  if (!f) return;
+  document.getElementById("valTurn").textContent = f.turn ?? "—";
+  document.getElementById("valPoints").textContent = f.points ?? "—";
+  document.getElementById("valEnemies").textContent = (f.enemies || []).length;
+  document.getElementById("valFood").textContent = (f.food || []).length;
+
+  const paths = f.bot_paths || {};
+  const snakes = f.snakes || [];
+  document.getElementById("snakesList").innerHTML = snakes.map(s => {
+    const geom = s.geometry || [];
+    const head = geom.length ? geom[0].join(",") : "—";
+    const p = paths[s.id] || [];
+    const target = p.length ? p[p.length - 1].join(",") : "—";
+    return `
+      <div class="snake-card">
+        <div style="display:flex; justify-content:space-between;">
+          <b>${s.id.slice(0, 8)}</b>
+          <span class="badge ${s.status === "alive" ? "b-alive" : "b-dead"}">${s.status}</span>
+        </div>
+        <div class="sub">Len: ${geom.length} | Head: [${head}]</div>
+        <div class="sub">Target: [${target}] (${p.length} steps)</div>
+      </div>
+    `;
+  }).join("") || '<div class="sub">No snakes</div>';
+
+  const errs = f.errors || [];
+  document.getElementById("errorsBox").textContent = errs.length ? errs.join("\n") : "None";
+}
+
+function project(pt, cx, cy, scale, center) {
+  const x = pt[0] - center[0];
+  const y = pt[1] - center[1];
+  const z = pt[2] - center[2];
+  const cyaw = Math.cos(cam.yaw), syaw = Math.sin(cam.yaw);
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const rx = x * cyaw - z * syaw;
+  const rz = x * syaw + z * cyaw;
+  const ry = y * cp - rz * sp;
+  const depth = y * sp + rz * cp;
+  const persp = 1.0 / (1.0 + depth * 0.004);
+  return {
+    sx: cx + cam.panX + rx * scale * persp,
+    sy: cy + cam.panY - ry * scale * persp,
+    depth,
+    scale: scale * persp,
+  };
+}
+
+function drawScene() {
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  if (!curFrame) return;
+
+  const ms = curFrame.mapSize || [100, 100, 100];
+  const center = [ms[0] / 2, ms[1] / 2, ms[2] / 2];
+  const scale = (Math.min(w, h) / Math.max(ms[0], ms[1], ms[2], 60)) * 0.65 * cam.zoom;
+  const cx = w / 2, cy = h / 2;
+
+  // Map bounding box
+  const corners = [
+    [0,0,0],[ms[0],0,0],[ms[0],ms[1],0],[0,ms[1],0],
+    [0,0,ms[2]],[ms[0],0,ms[2]],[ms[0],ms[1],ms[2]],[0,ms[1],ms[2]],
+  ].map(c => project(c, cx, cy, scale, center));
+  const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+  ctx.strokeStyle = "#1f2937";
+  ctx.lineWidth = 1.2;
+  for (const [a, b] of edges) {
+    ctx.beginPath();
+    ctx.moveTo(corners[a].sx, corners[a].sy);
+    ctx.lineTo(corners[b].sx, corners[b].sy);
+    ctx.stroke();
+  }
+
+  const drawItems = [];
+
+  for (const f of curFrame.fences || []) {
+    const p = project(f, cx, cy, scale, center);
+    drawItems.push({ depth: p.depth, p, size: Math.max(3, p.scale * 0.9), color: "#4b5563", label: "" });
+  }
+  for (const m of curFrame.food || []) {
+    const c = m.c || m;
+    const p = project(c, cx, cy, scale, center);
+    const val = m.points ?? 1;
+    drawItems.push({ depth: p.depth, p, size: Math.max(3, p.scale * 0.7), color: "#f59e0b", label: String(val) });
+  }
+  for (const sp of (curFrame.specialFood || {}).suspicious || []) {
+    const p = project(sp, cx, cy, scale, center);
+    drawItems.push({ depth: p.depth, p, size: Math.max(4, p.scale * 0.8), color: "#a855f7", label: "?" });
+  }
+  for (const en of curFrame.enemies || []) {
+    for (let i = 0; i < (en.geometry || []).length; i++) {
+      const p = project(en.geometry[i], cx, cy, scale, center);
+      drawItems.push({ depth: p.depth, p, size: Math.max(4, p.scale * 0.95), color: i === 0 ? "#ef4444" : "#b91c1c", label: "" });
+    }
+  }
+  for (const s of curFrame.snakes || []) {
+    if (s.status !== "alive") continue;
+    const geom = s.geometry || [];
+    for (let i = 0; i < geom.length; i++) {
+      const p = project(geom[i], cx, cy, scale, center);
+      drawItems.push({ depth: p.depth, p, size: Math.max(5, p.scale * 1.0), color: i === 0 ? "#4ade80" : "#16a34a", label: "" });
+    }
+  }
+
+  // Painter's algorithm (back-to-front)
+  drawItems.sort((a, b) => b.depth - a.depth);
+  for (const it of drawItems) {
+    const half = it.size / 2;
+    ctx.fillStyle = it.color;
+    ctx.fillRect(it.p.sx - half, it.p.sy - half, it.size, it.size);
+    if (it.label) {
+      ctx.fillStyle = "#e6edf3";
+      ctx.font = `${Math.max(10, Math.floor(11 * devicePixelRatio))}px monospace`;
+      ctx.fillText(it.label, it.p.sx + half + 2, it.p.sy + 4);
+    }
+  }
+
+  // Planned bot paths
+  const paths = curFrame.bot_paths || {};
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 2;
+  for (const pts of Object.values(paths)) {
+    if (!pts || pts.length < 2) continue;
+    ctx.beginPath();
+    const p0 = project(pts[0], cx, cy, scale, center);
+    ctx.moveTo(p0.sx, p0.sy);
+    for (let i = 1; i < pts.length; i++) {
+      const pi = project(pts[i], cx, cy, scale, center);
+      ctx.lineTo(pi.sx, pi.sy);
+    }
+    ctx.stroke();
+  }
+}
+
+window.addEventListener("keydown", e => {
+  if (mode !== "timeline") return;
+  if (e.key === "ArrowLeft") stepFrame(-1);
+  if (e.key === "ArrowRight") stepFrame(1);
+  if (e.key === " ") { e.preventDefault(); togglePlay(); }
+});
+
+resizeCanvas();
+loadFiles(false);
+setInterval(() => {
+  if (mode === "live" && selectedFile) {
+    fetchFrame(-1);
+  }
+}, 1000);
+</script>
+</body>
+</html>
