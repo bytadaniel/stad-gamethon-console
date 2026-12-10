@@ -14,31 +14,31 @@ from typing import Any
 HTML_PATH = Path(__file__).resolve().parent / "visualizer.html"
 
 
-def list_jsonl_files(roots: list[Path]) -> list[dict[str, Any]]:
-    """Сканирует директории логов и возвращает список .jsonl файлов, отсортированный по свежести."""
+def list_jsonl_files(logs_dir: Path) -> list[dict[str, Any]]:
+    """Сканирует только директорию логов своего мира (logs/snake3d) и возвращает .jsonl файлы."""
     found: list[dict[str, Any]] = []
+    if not logs_dir.exists():
+        return found
+    base = logs_dir.resolve()
     seen: set[Path] = set()
-    for root in roots:
-        if not root.exists():
+    for p in base.rglob("*.jsonl"):
+        rp = p.resolve()
+        if rp in seen or not p.is_file():
             continue
-        for p in root.rglob("*.jsonl"):
-            rp = p.resolve()
-            if rp in seen or not p.is_file():
-                continue
-            seen.add(rp)
-            st = p.stat()
-            try:
-                rel = str(p.relative_to(Path.cwd()))
-            except ValueError:
-                rel = str(p)
-            found.append(
-                {
-                    "path": str(rp),
-                    "label": rel,
-                    "size_bytes": st.st_size,
-                    "mtime": st.st_mtime,
-                }
-            )
+        seen.add(rp)
+        st = p.stat()
+        try:
+            rel = str(rp.relative_to(base))
+        except ValueError:
+            rel = p.name
+        found.append(
+            {
+                "path": str(rp),
+                "label": rel,
+                "size_bytes": st.st_size,
+                "mtime": st.st_mtime,
+            }
+        )
     found.sort(key=lambda x: x["mtime"], reverse=True)
     return found
 
@@ -152,7 +152,7 @@ def get_frame_payload(file_path: Path, index: int) -> dict[str, Any]:
     return _FRAME_CACHE.get_frame(file_path, index)
 
 
-def make_handler(scan_roots: list[Path]) -> type[BaseHTTPRequestHandler]:
+def make_handler(logs_dir: Path) -> type[BaseHTTPRequestHandler]:
     class VisualizerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -184,7 +184,7 @@ def make_handler(scan_roots: list[Path]) -> type[BaseHTTPRequestHandler]:
                 return
 
             if parsed.path == "/api/files":
-                self._send_json(HTTPStatus.OK, {"files": list_jsonl_files(scan_roots)})
+                self._send_json(HTTPStatus.OK, {"files": list_jsonl_files(logs_dir)})
                 return
 
             if parsed.path == "/api/frame":
@@ -195,11 +195,10 @@ def make_handler(scan_roots: list[Path]) -> type[BaseHTTPRequestHandler]:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "file parameter required"})
                     return
                 target = Path(file_arg).resolve()
-                allowed = any(
-                    target == r.resolve() or r.resolve() in target.parents for r in scan_roots if r.exists()
-                )
+                base = logs_dir.resolve()
+                allowed = logs_dir.exists() and (target == base or base in target.parents)
                 if not allowed:
-                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Access denied outside log roots"})
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Access denied outside logs/snake3d"})
                     return
                 try:
                     self._send_json(HTTPStatus.OK, get_frame_payload(target, index))
@@ -215,7 +214,6 @@ def make_handler(scan_roots: list[Path]) -> type[BaseHTTPRequestHandler]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Snake3D Web Visualizer")
     parser.add_argument("--logs-dir", default="logs/snake3d")
-    parser.add_argument("--samples-dir", default="")
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8092)
     # Совместимость с общими флагами dashboard/bot
@@ -224,11 +222,9 @@ def main() -> None:
     parser.add_argument("--team-name", default="")
     args, _ = parser.parse_known_args()
 
-    roots = [Path(args.logs_dir)]
-    if args.samples_dir:
-        roots.append(Path(args.samples_dir))
-    server = ThreadingHTTPServer((args.bind, args.port), make_handler(roots))
-    print(f"[Snake3D Visualizer] listening on http://{args.bind}:{args.port}", flush=True)
+    logs_dir = Path(args.logs_dir)
+    server = ThreadingHTTPServer((args.bind, args.port), make_handler(logs_dir))
+    print(f"[Snake3D Visualizer] listening on http://{args.bind}:{args.port} logs={logs_dir}", flush=True)
     server.serve_forever()
 
 

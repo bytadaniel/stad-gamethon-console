@@ -341,8 +341,9 @@ class BotConsoleTests(unittest.TestCase):
                 '{"turn":2,"points":25,"snakes":[{"id":"s1","status":"alive","geometry":[[2,2,3]]}]}\n',
                 encoding="utf-8",
             )
-            files = list_jsonl_files([root / "logs" / "snake3d"])
+            files = list_jsonl_files(root / "logs" / "snake3d")
             self.assertEqual(len(files), 1)
+            self.assertEqual(files[0]["label"], "run1/Round_1.jsonl")
 
             live = get_frame_payload(f1, -1)
             self.assertEqual(live["total_frames"], 2)
