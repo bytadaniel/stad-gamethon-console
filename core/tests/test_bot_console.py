@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import io
 import json
 import socket
+import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 CONSOLE_DIR = Path(__file__).resolve().parents[1]
 CONSOLE_ROOT = CONSOLE_DIR.parent
@@ -67,7 +69,6 @@ class BotConsoleTests(unittest.TestCase):
                 "record_jsonl": "",
             },
             Path("/app"),
-            for_docker=True,
             output_path="logs/snake3d/s1/round_1.jsonl",
         )
         self.assertIn("console/bots/snake3d/bot.py", args)
@@ -95,109 +96,156 @@ class BotConsoleTests(unittest.TestCase):
     def test_world_team_host_image_runner_lifecycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bot_dir = root / "console" / "bots" / "snake3d"
-            bot_dir.mkdir(parents=True)
-            (bot_dir / "bot.py").write_text(DUMMY_BOT_SCRIPT, encoding="utf-8")
-            dash_dir = root / "console" / "dashboards" / "snake3d"
-            dash_dir.mkdir(parents=True)
-            (dash_dir / "dashboard.py").write_text(DUMMY_BOT_SCRIPT, encoding="utf-8")
             db_path = root / "console.db"
 
-            mgr = BotManager(root_dir=root, db_path=db_path)
-            self.assertTrue(any(w["id"] == "snake3d" for w in mgr.list_worlds()))
-            self.assertTrue((root / "logs" / "snake3d").is_dir())
-            self.assertTrue((root / "logs" / "datsescape").is_dir())
+            def fake_run(cmd, *args, **kwargs):
+                res = mock.MagicMock()
+                res.returncode = 0
+                res.stderr = ""
+                if cmd[:2] == ["docker", "run"]:
+                    res.stdout = "abcdef1234567890\n"
+                elif cmd[:2] == ["docker", "inspect"]:
+                    res.stdout = "0\n"
+                else:
+                    res.stdout = ""
+                return res
 
-            team = mgr.create_team({"world_id": "snake3d", "name": "stadteam"})
-            host = mgr.create_host(
-                {
-                    "world_id": "snake3d",
-                    "team_id": team["id"],
-                    "name": "test",
-                    "host_url": "http://127.0.0.1:9999",
-                    "token": "579b8a48-2f2b-4f92-88dc-d7f25fd4b1c2",
-                }
-            )
-            self.assertEqual(host["token_masked"], "579b...b1c2")
+            def fake_popen(cmd, *args, **kwargs):
+                stop_ev = mock.MagicMock()
+                lines = [
+                    "BOT_READY host=http://127.0.0.1:9999 token=579b8a48-2f2b-4f92-88dc-d7f25fd4b1c2\n"
+                ]
 
-            img1 = mgr.create_image(
-                {
-                    "world_id": "snake3d",
-                    "team_id": team["id"],
-                    "host_id": host["id"],
-                    "name": "snake-test-1",
-                    "log_name": "my_run",
-                    "round_id": "r-42",
-                    "max_rps": 2.5,
-                    "runner_mode": "subprocess",
-                    "restart_policy": "no",
-                }
-            )
-            img_id = img1["id"]
-            self.assertTrue((root / "logs" / "snake3d" / "my_run").is_dir())
+                class FakeStdout:
+                    def __init__(self):
+                        self._idx = 0
+                        self._closed = False
 
-            started = mgr.start_image(img_id)
-            self.assertEqual(started["status"], "running")
-            self.assertEqual(started["current_log_file"], "logs/snake3d/my_run/round_1.jsonl")
-            time.sleep(0.3)
-            self.assertTrue((root / "logs" / "snake3d" / "my_run" / "round_1.jsonl").is_file())
+                    def __iter__(self):
+                        return self
 
-            logs = "\n".join(mgr.get_logs(img_id))
-            self.assertIn("BOT_READY", logs)
-            self.assertNotIn("579b8a48-2f2b-4f92-88dc-d7f25fd4b1c2", logs)
-            self.assertIn("579b...b1c2", logs)
+                    def __next__(self):
+                        if self._closed:
+                            raise StopIteration
+                        if self._idx < len(lines):
+                            val = lines[self._idx]
+                            self._idx += 1
+                            return val
+                        import threading
+                        if not hasattr(self, "_ev"):
+                            self._ev = threading.Event()
+                        self._ev.wait(timeout=5.0)
+                        raise StopIteration
 
-            updated = mgr.update_image(img_id, {"max_rps": 4.0, "round_id": "r-43"})
-            self.assertTrue(updated["pending_restart"])
+                    def close(self):
+                        self._closed = True
+                        if hasattr(self, "_ev"):
+                            self._ev.set()
 
-            restarted = mgr.restart_image(img_id)
-            self.assertEqual(restarted["status"], "running")
-            self.assertFalse(restarted["pending_restart"])
-            self.assertEqual(restarted["restarts"], 1)
-            self.assertEqual(restarted["current_log_file"], "logs/snake3d/my_run/round_2.jsonl")
-            time.sleep(0.3)
-            self.assertIn("rps=4.0", "\n".join(mgr.get_logs(img_id)))
-            self.assertTrue((root / "logs" / "snake3d" / "my_run" / "round_2.jsonl").is_file())
+                proc = mock.MagicMock()
+                proc.stdout = FakeStdout()
+                proc.poll.return_value = None
+                proc.terminate.side_effect = proc.stdout.close
+                proc.kill.side_effect = proc.stdout.close
+                proc.wait.return_value = 0
+                return proc
 
-            # На один мир можно запустить только один bot, но dashboard того же мира может работать параллельно
-            img2 = mgr.create_image(
-                {
-                    "world_id": "snake3d",
-                    "team_id": team["id"],
-                    "host_id": host["id"],
-                    "name": "snake-test-2",
-                    "runner_mode": "subprocess",
-                    "restart_policy": "no",
-                }
-            )
-            with self.assertRaises(RuntimeError):
-                mgr.start_image(img2["id"])
+            with (
+                mock.patch("runners.subprocess.run", side_effect=fake_run),
+                mock.patch("runners.subprocess.Popen", side_effect=fake_popen),
+                mock.patch.object(BotManager, "_reconcile_running_containers"),
+            ):
+                mgr = BotManager(root_dir=root, db_path=db_path)
+                self.assertTrue(any(w["id"] == "snake3d" for w in mgr.list_worlds()))
+                self.assertTrue((root / "logs" / "snake3d").is_dir())
+                self.assertTrue((root / "logs" / "datsescape").is_dir())
 
-            dash = mgr.create_image(
-                {
-                    "world_id": "snake3d",
-                    "team_id": team["id"],
-                    "host_id": host["id"],
-                    "name": "snake-dash",
-                    "kind": "dashboard",
-                    "dashboard_port": 8095,
-                    "runner_mode": "subprocess",
-                    "restart_policy": "no",
-                }
-            )
-            dash_started = mgr.start_image(dash["id"])
-            self.assertEqual(dash_started["status"], "running")
-            self.assertEqual(mgr.get_dashboard_target(dash["id"]), ("127.0.0.1", 8095))
-            mgr.stop_image(dash["id"])
+                team = mgr.create_team({"world_id": "snake3d", "name": "stadteam"})
+                host = mgr.create_host(
+                    {
+                        "world_id": "snake3d",
+                        "team_id": team["id"],
+                        "name": "test",
+                        "host_url": "http://127.0.0.1:9999",
+                        "token": "579b8a48-2f2b-4f92-88dc-d7f25fd4b1c2",
+                    }
+                )
+                self.assertEqual(host["token_masked"], "579b...b1c2")
 
-            mgr.stop_image(img_id)
-            mgr.shutdown_all()
+                img1 = mgr.create_image(
+                    {
+                        "world_id": "snake3d",
+                        "team_id": team["id"],
+                        "host_id": host["id"],
+                        "name": "snake-test-1",
+                        "log_name": "my_run",
+                        "round_id": "r-42",
+                        "max_rps": 2.5,
+                        "restart_policy": "no",
+                    }
+                )
+                img_id = img1["id"]
+                self.assertTrue((root / "logs" / "snake3d" / "my_run").is_dir())
 
-            mgr2 = BotManager(root_dir=root, db_path=db_path)
-            imgs2 = mgr2.list_images("snake3d")
-            self.assertEqual(len(imgs2), 3)
-            self.assertEqual(imgs2[0]["max_rps"], 4.0)
-            mgr2.shutdown_all()
+                started = mgr.start_image(img_id)
+                self.assertEqual(started["status"], "running")
+                self.assertEqual(started["container_id"], "abcdef123456")
+                self.assertEqual(started["current_log_file"], "logs/snake3d/my_run/round_1.jsonl")
+
+                logs = "\n".join(mgr.get_logs(img_id))
+                self.assertIn("Started container", logs)
+                self.assertNotIn("579b8a48-2f2b-4f92-88dc-d7f25fd4b1c2", logs)
+
+                updated = mgr.update_image(img_id, {"max_rps": 4.0, "round_id": "r-43"})
+                self.assertTrue(updated["pending_restart"])
+
+                # Создаём round_1.jsonl, чтобы проверить автоинкремент на round_2.jsonl при рестарте
+                (root / "logs" / "snake3d" / "my_run" / "round_1.jsonl").write_text("", encoding="utf-8")
+                restarted = mgr.restart_image(img_id)
+                self.assertEqual(restarted["status"], "running")
+                self.assertFalse(restarted["pending_restart"])
+                self.assertEqual(restarted["restarts"], 1)
+                self.assertEqual(restarted["current_log_file"], "logs/snake3d/my_run/round_2.jsonl")
+
+                # На один мир можно запустить только один bot, но dashboard того же мира может работать параллельно
+                img2 = mgr.create_image(
+                    {
+                        "world_id": "snake3d",
+                        "team_id": team["id"],
+                        "host_id": host["id"],
+                        "name": "snake-test-2",
+                        "restart_policy": "no",
+                    }
+                )
+                with self.assertRaises(RuntimeError):
+                    mgr.start_image(img2["id"])
+
+                dash = mgr.create_image(
+                    {
+                        "world_id": "snake3d",
+                        "team_id": team["id"],
+                        "host_id": host["id"],
+                        "name": "snake-dash",
+                        "kind": "dashboard",
+                        "dashboard_port": 8095,
+                        "restart_policy": "no",
+                    }
+                )
+                dash_started = mgr.start_image(dash["id"])
+                self.assertEqual(dash_started["status"], "running")
+                self.assertEqual(
+                    mgr.get_dashboard_target(dash["id"]),
+                    (f"datsescape-bot-{dash['id']}", 8095),
+                )
+                mgr.stop_image(dash["id"])
+                mgr.stop_image(img_id)
+                mgr.shutdown_all(stop_containers=True)
+
+                mgr2 = BotManager(root_dir=root, db_path=db_path)
+                imgs2 = mgr2.list_images("snake3d")
+                self.assertEqual(len(imgs2), 3)
+                self.assertEqual(imgs2[0]["max_rps"], 4.0)
+                mgr2.shutdown_all(stop_containers=False)
 
     def test_snake3d_dashboard_analyzers(self) -> None:
         rounds = analyze_rounds(

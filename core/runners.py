@@ -6,7 +6,6 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -63,7 +62,7 @@ def effective_record_path(img: dict[str, Any]) -> str:
 
 
 def resolve_entrypoint(img: dict[str, Any]) -> str:
-    """Возвращает относительный путь entrypoint для образа (бот, дашборд, планировщик или визуализатор)."""
+    """Возвращает относительный путь entrypoint для образа внутри контейнера."""
     custom = str(img.get("entrypoint", "")).strip()
     if custom:
         return custom
@@ -86,12 +85,9 @@ def resolve_docker_image(img: dict[str, Any]) -> str:
     return KIND_DOCKER_IMAGES.get(kind, "datsescape-bot:local")
 
 
-def build_bot_script_args(
-    img: dict[str, Any], root_dir: Path, for_docker: bool = False, output_path: str | None = None
-) -> list[str]:
-    """Собирает CLI-аргументы для запуска скрипта образа из SQLite-записи."""
-    script_rel = resolve_entrypoint(img)
-    script_path = script_rel if for_docker else str(root_dir / script_rel)
+def build_bot_script_args(img: dict[str, Any], root_dir: Path, output_path: str | None = None) -> list[str]:
+    """Собирает CLI-аргументы для запуска скрипта образа внутри Docker-контейнера."""
+    script_path = resolve_entrypoint(img)
     kind = str(img.get("kind", "bot"))
     token = str(img.get("host_token", "")).strip()
     extra = str(img.get("extra_args", "")).strip()
@@ -114,17 +110,13 @@ def build_bot_script_args(
         return args
 
     if kind == "scheduler":
-        default_console = (
-            os.environ.get("BOT_CONSOLE_INTERNAL_URL", "http://datsescape-console:8090")
-            if for_docker
-            else f"http://127.0.0.1:{os.environ.get('BOT_CONSOLE_PORT', '8090')}"
-        )
+        console_url = os.environ.get("BOT_CONSOLE_INTERNAL_URL", "http://datsescape-console:8090")
         args = [
             script_path,
             "--host",
             str(img["host_url"]).rstrip("/"),
             "--console-url",
-            default_console,
+            console_url,
             "--target-image-id",
             str(img.get("target_image_id", "")).strip(),
         ]
@@ -155,7 +147,7 @@ def build_bot_script_args(
 
 
 def is_docker_available(image_name: str = "datsescape-bot:local") -> bool:
-    """Проверяет, доступен ли Docker daemon и собран ли образ бота."""
+    """Проверяет, доступен ли Docker daemon."""
     if shutil.which("docker") is None:
         return False
     try:
@@ -172,13 +164,11 @@ def is_docker_available(image_name: str = "datsescape-bot:local") -> bool:
 
 
 class ImageRuntime:
-    """Живое runtime-состояние образа бота поверх конфигурации из SQLite."""
+    """Живое runtime-состояние Docker-контейнера поверх конфигурации из SQLite."""
 
     def __init__(self, image_id: str) -> None:
         self.image_id = image_id
         self.status: str = "stopped"  # stopped | starting | running | restarting | crashed
-        self.active_runner: str = ""
-        self.pid: int | None = None
         self.container_id: str = ""
         self.started_at: float | None = None
         self.stopped_at: float | None = None
@@ -222,6 +212,7 @@ class ImageRuntime:
             )
             return {
                 **resolved,
+                "runner_mode": "docker",
                 "collect_suspicious": bool(resolved.get("collect_suspicious")),
                 "token_masked": mask_token(token),
                 "has_token": bool(token.strip()),
@@ -230,8 +221,7 @@ class ImageRuntime:
                 "current_log_file": self.current_log_file or effective_record_path(resolved),
                 "effective_record_jsonl": self.current_log_file or effective_record_path(resolved),
                 "status": self.status,
-                "active_runner": self.active_runner,
-                "pid": self.pid,
+                "active_runner": "docker",
                 "container_id": self.container_id,
                 "uptime_sec": uptime,
                 "exit_code": self.exit_code,
@@ -242,7 +232,7 @@ class ImageRuntime:
 
 
 class BotManager:
-    """Менеджер Worlds -> Teams -> Hosts -> Images -> Runner."""
+    """Docker-оркестратор Worlds -> Teams -> Hosts -> Images -> Containers."""
 
     def __init__(self, root_dir: Path, db_path: Path | None = None) -> None:
         self.root_dir = root_dir
@@ -256,7 +246,7 @@ class BotManager:
         self._reconcile_running_containers()
 
     def _reconcile_running_containers(self) -> None:
-        """Подхватывает уже работающие Docker-контейнеры после перезапуска самой консоли."""
+        """Подхватывает уже работающие Docker-контейнеры после перезапуска консоли."""
         if shutil.which("docker") is None:
             return
         try:
@@ -291,11 +281,11 @@ class BotManager:
                 )
                 with rt.lock:
                     rt._proc = log_proc
-                    rt.active_runner = "docker"
                     rt.container_id = cid[:12]
                     rt.started_at = time.time()
                     rt.status = "running"
                     rt.active_token = str(img.get("host_token", "")).strip()
+                    rt.runtime_log_path = ensure_image_log_dir(self.root_dir, img) / "runtime.log"
                 t = threading.Thread(
                     target=self._watch_docker, args=(rt, cname, log_proc), daemon=True
                 )
@@ -366,7 +356,7 @@ class BotManager:
     def delete_host(self, host_id: str) -> None:
         self.storage.delete_host(host_id)
 
-    # ---- Images + Runner ----
+    # ---- Images + Containers ----
 
     def list_images(self, world_id: str | None = None, team_id: str | None = None) -> list[dict[str, Any]]:
         rows = self.storage.list_images_resolved(world_id, team_id)
@@ -446,22 +436,20 @@ class BotManager:
         with rt.lock:
             rt.stop_requested = True
             proc = rt._proc
-            runner = rt.active_runner
             container_name = f"datsescape-bot-{image_id}"
 
-        if runner == "docker":
-            subprocess.run(
-                ["docker", "stop", "-t", "3", container_name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
-            subprocess.run(
-                ["docker", "rm", "-f", container_name],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-            )
+        subprocess.run(
+            ["docker", "stop", "-t", "3", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        subprocess.run(
+            ["docker", "rm", "-f", container_name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
 
         if proc is not None and proc.poll() is None:
             proc.terminate()
@@ -473,7 +461,6 @@ class BotManager:
 
         with rt.lock:
             rt._proc = None
-            rt.pid = None
             rt.container_id = ""
             rt.status = "stopped"
             rt.pending_restart = False
@@ -496,23 +483,19 @@ class BotManager:
         rt = self._get_runtime(image_id)
         with rt.lock:
             if rt.status != "running":
-                raise RuntimeError("Dashboard container is not running")
-            runner = rt.active_runner
-        port = int(img.get("dashboard_port", 8091))
-        host = f"datsescape-bot-{image_id}" if runner == "docker" else "127.0.0.1"
-        return host, port
+                raise RuntimeError("Container is not running")
+        port = int(img.get("dashboard_port", 8091 if kind == "dashboard" else 8092))
+        return f"datsescape-bot-{image_id}", port
 
     def shutdown_all(self, stop_containers: bool | None = None) -> None:
         keep_docker = (
-            os.environ.get("BOT_CONSOLE_KEEP_CONTAINERS", "0") == "1"
+            os.environ.get("BOT_CONSOLE_KEEP_CONTAINERS", "1") == "1"
             if stop_containers is None
             else (not stop_containers)
         )
         for row in self.storage.list_images_resolved():
             rt = self._get_runtime(row["id"])
-            with rt.lock:
-                runner = rt.active_runner
-            if keep_docker and runner == "docker":
+            if keep_docker:
                 with rt.lock:
                     if rt._proc is not None and rt._proc.poll() is None:
                         rt._proc.terminate()
@@ -520,73 +503,24 @@ class BotManager:
             self.stop_image(row["id"], ignore_missing=True)
         self.storage.close()
 
-    def _choose_runner(self, img: dict[str, Any]) -> str:
-        mode = str(img.get("runner_mode", "auto"))
-        if mode == "docker":
-            return "docker"
-        if mode == "subprocess":
-            return "subprocess"
-        return "docker" if is_docker_available(resolve_docker_image(img)) else "subprocess"
-
     def _spawn_runtime(
         self, rt: ImageRuntime, img: dict[str, Any], explicit_log_file: str | None = None
     ) -> None:
         try:
-            kind = str(img.get("kind", "bot"))
             log_dir = ensure_image_log_dir(self.root_dir, img)
-            if kind == "bot":
+            if str(img.get("kind", "bot")) == "bot":
                 out_path = explicit_log_file or next_round_jsonl_path(self.root_dir, img)
             else:
                 out_path = ""
             with rt.lock:
                 rt.current_log_file = out_path
                 rt.runtime_log_path = log_dir / "runtime.log"
-            if self._choose_runner(img) == "docker":
-                self._spawn_docker(rt, img, out_path)
-            else:
-                self._spawn_subprocess(rt, img, out_path)
+            self._spawn_docker(rt, img, out_path)
         except Exception as exc:
             with rt.lock:
                 rt.status = "crashed"
                 rt.last_error = str(exc)
             rt.append_log(f"ERROR: {exc}")
-
-    def _spawn_subprocess(self, rt: ImageRuntime, img: dict[str, Any], out_path: str) -> None:
-        script_args = build_bot_script_args(img, self.root_dir, for_docker=False, output_path=out_path)
-        cmd = [sys.executable, *script_args]
-        rec_path = Path(out_path)
-        if not rec_path.is_absolute():
-            (self.root_dir / rec_path).parent.mkdir(parents=True, exist_ok=True)
-        else:
-            rec_path.parent.mkdir(parents=True, exist_ok=True)
-
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["BOT_ROUND_ID"] = str(img.get("round_id", ""))
-        env["ARENA_HOST"] = str(img["host_url"])
-
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(self.root_dir),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        with rt.lock:
-            rt._proc = proc
-            rt.active_runner = "subprocess"
-            rt.pid = proc.pid
-            rt.container_id = ""
-            rt.started_at = time.time()
-            rt.status = "running"
-
-        rt.append_log(
-            f"Started subprocess PID={proc.pid} world={img['world_slug']} team={img['team_name']} host={img['host_url']}"
-        )
-        t = threading.Thread(target=self._watch_process, args=(rt, proc), daemon=True)
-        t.start()
 
     def _spawn_docker(self, rt: ImageRuntime, img: dict[str, Any], out_path: str) -> None:
         container_name = f"datsescape-bot-{img['id']}"
@@ -596,18 +530,14 @@ class BotManager:
             stderr=subprocess.DEVNULL,
             check=False,
         )
-        script_args = build_bot_script_args(img, self.root_dir, for_docker=True, output_path=out_path)
+        script_args = build_bot_script_args(img, self.root_dir, output_path=out_path)
         (self.root_dir / "logs").mkdir(parents=True, exist_ok=True)
         volumes_from = os.environ.get("BOT_CONSOLE_VOLUMES_FROM", "").strip()
         volume_args = (
             ["--volumes-from", volumes_from]
             if volumes_from
-            else [
-                "-v",
-                f"{(self.root_dir / 'logs').resolve()}:/app/logs",
-            ]
+            else ["-v", f"{(self.root_dir / 'logs').resolve()}:/app/logs"]
         )
-
         docker_net = os.environ.get("BOT_CONSOLE_DOCKER_NETWORK", "").strip()
         net_args = ["--network", docker_net] if docker_net else []
 
@@ -647,8 +577,6 @@ class BotManager:
         )
         with rt.lock:
             rt._proc = log_proc
-            rt.active_runner = "docker"
-            rt.pid = None
             rt.container_id = cid
             rt.started_at = time.time()
             rt.status = "running"
@@ -660,17 +588,6 @@ class BotManager:
             target=self._watch_docker, args=(rt, container_name, log_proc), daemon=True
         )
         t.start()
-
-    def _watch_process(self, rt: ImageRuntime, proc: subprocess.Popen[str]) -> None:
-        try:
-            if proc.stdout is not None:
-                for line in proc.stdout:
-                    rt.append_log(line)
-        finally:
-            if proc.stdout is not None:
-                proc.stdout.close()
-        code = proc.wait()
-        self._handle_exit(rt, code)
 
     def _watch_docker(
         self, rt: ImageRuntime, container_name: str, log_proc: subprocess.Popen[str]
@@ -704,7 +621,6 @@ class BotManager:
     def _handle_exit(self, rt: ImageRuntime, exit_code: int) -> None:
         with rt.lock:
             rt._proc = None
-            rt.pid = None
             rt.container_id = ""
             rt.exit_code = exit_code
             rt.stopped_at = time.time()
@@ -726,13 +642,13 @@ class BotManager:
                 rt.status = "stopped" if exit_code == 0 else "crashed"
                 if exit_code != 0:
                     rt.last_error = f"exit code {exit_code}"
-                rt.append_log(f"Process exited with code {exit_code}")
+                rt.append_log(f"Container exited with code {exit_code}")
                 return
             rt.status = "restarting"
             rt.restarts += 1
             rt.last_error = f"restarting after exit code {exit_code}"
 
-        rt.append_log(f"Process exited ({exit_code}), auto-restarting in 1.5s...")
+        rt.append_log(f"Container exited ({exit_code}), auto-restarting in 1.5s...")
         time.sleep(1.5)
         with rt.lock:
             if rt.stop_requested:

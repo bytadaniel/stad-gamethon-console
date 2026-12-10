@@ -663,23 +663,13 @@
           </div>
         </div>
 
-        <div class="row2">
-          <div>
-            <label>Restart Policy</label>
-            <select id="imageRestartPolicy">
-              <option value="on-failure">on-failure</option>
-              <option value="always">always</option>
-              <option value="no">no</option>
-            </select>
-          </div>
-          <div>
-            <label>Runtime</label>
-            <select id="imageRunnerMode">
-              <option value="auto">auto</option>
-              <option value="docker">docker</option>
-              <option value="subprocess">subprocess</option>
-            </select>
-          </div>
+        <div>
+          <label>Restart Policy</label>
+          <select id="imageRestartPolicy">
+            <option value="on-failure">on-failure</option>
+            <option value="always">always</option>
+            <option value="no">no</option>
+          </select>
         </div>
 
         <div id="snake3dOpts">
@@ -760,7 +750,7 @@ function imageNameById(iid) {
 async function loadMeta() {
   const meta = await api("/api/meta");
   document.getElementById("metaInfo").textContent =
-    `Docker: ${meta.docker_available ? "ready" : "fallback"} | DB: ${meta.db_path}`;
+    `Docker: ${meta.docker_available ? "ready" : "unavailable"} | DB: ${meta.db_path}`;
 }
 
 async function refreshAll() {
@@ -910,8 +900,7 @@ function renderContainersTable() {
           ${b.last_error ? `<div class="err-text">${b.last_error}</div>` : ""}
         </td>
         <td class="sub">
-          ${b.active_runner || b.runner_mode}
-          ${b.pid ? `PID=${b.pid}` : ""} ${b.container_id ? `CID=${b.container_id}` : ""}
+          ${b.container_id ? `CID=${b.container_id}` : "docker"}
           <div>Restarts: ${b.restarts}</div>
         </td>
         <td>${outputCell}</td>
@@ -996,10 +985,10 @@ function renderImagesTable() {
     return;
   }
   tbody.innerHTML = pageItems.map(b => {
-    let params = b.runner_mode;
-    if (b.kind === "bot") params = `RPS: ${b.max_rps} | Round: ${b.round_id || "—"} | ${b.runner_mode}`;
-    else if (isWebKind(b.kind)) params = `Port: ${b.dashboard_port} | ${b.runner_mode}`;
-    else if (b.kind === "scheduler") params = `Target: ${imageNameById(b.target_image_id) || "—"} | ${b.runner_mode}`;
+    let params = "docker";
+    if (b.kind === "bot") params = `RPS: ${b.max_rps} | Round: ${b.round_id || "—"}`;
+    else if (isWebKind(b.kind)) params = `Port: ${b.dashboard_port}`;
+    else if (b.kind === "scheduler") params = `Target: ${imageNameById(b.target_image_id) || "—"}`;
 
     return `
       <tr>
@@ -1230,7 +1219,6 @@ function openImageModal(iid) {
     document.getElementById("imageRoundId").value = b.round_id || "";
     document.getElementById("imageMaxRps").value = b.max_rps;
     document.getElementById("imageRestartPolicy").value = b.restart_policy;
-    document.getElementById("imageRunnerMode").value = b.runner_mode;
     document.getElementById("imageCollectSusp").checked = !!b.collect_suspicious;
     document.getElementById("imageSuspRadius").value = b.suspicious_radius;
     document.getElementById("imageExtraArgs").value = b.extra_args || "";
@@ -1249,7 +1237,6 @@ function openImageModal(iid) {
     document.getElementById("imageRoundId").value = "";
     document.getElementById("imageMaxRps").value = "2.5";
     document.getElementById("imageRestartPolicy").value = "on-failure";
-    document.getElementById("imageRunnerMode").value = "auto";
     document.getElementById("imageCollectSusp").checked = false;
     document.getElementById("imageSuspRadius").value = "12";
     document.getElementById("imageExtraArgs").value = "";
@@ -1327,7 +1314,6 @@ async function submitImage(e, andRestart) {
     round_id: document.getElementById("imageRoundId").value,
     max_rps: parseFloat(document.getElementById("imageMaxRps").value || "2.5"),
     restart_policy: document.getElementById("imageRestartPolicy").value,
-    runner_mode: document.getElementById("imageRunnerMode").value,
     collect_suspicious: document.getElementById("imageCollectSusp").checked,
     suspicious_radius: parseInt(document.getElementById("imageSuspRadius").value || "12", 10),
     extra_args: document.getElementById("imageExtraArgs").value,

@@ -63,7 +63,7 @@ console/
 ├── cli.sh                  # CLI для сборки, запуска и статуса стека
 ├── docker-compose.yaml     # Описание образов и сервиса console
 ├── .env.example            # Шаблон переменных окружения
-├── core/                   # Ядро консоли (HTTP API, SQLite, Docker/Subprocess runner, Web UI)
+├── core/                   # Ядро консоли (HTTP API, SQLite, Docker runner, Web UI)
 ├── bots/                   # Боты по мирам (snake3d/, datsescape/) + Dockerfile
 ├── dashboards/             # Веб-дашборды по мирам (snake3d/) + Dockerfile
 ├── visualizers/            # Веб-визуализаторы по мирам (snake3d/) + Dockerfile
