@@ -51,6 +51,8 @@ def analyze_rounds(rounds_resp: dict[str, Any]) -> dict[str, Any]:
         )
         rem_end = int((en_dt - now_dt).total_seconds()) if (is_active and en_dt) else None
         rem_start = int((st_dt - now_dt).total_seconds()) if (st_dt and st_dt > now_dt) else None
+        elapsed_sec = int((now_dt - st_dt).total_seconds()) if (is_active and st_dt) else None
+        total_sec = int((en_dt - st_dt).total_seconds()) if (st_dt and en_dt) else int(r.get("duration", 0) or 0)
         item = {
             "name": r.get("name", ""),
             "status": status,
@@ -61,6 +63,8 @@ def analyze_rounds(rounds_resp: dict[str, Any]) -> dict[str, Any]:
             "is_active": is_active,
             "seconds_to_end": rem_end,
             "seconds_to_start": rem_start,
+            "elapsed_sec": elapsed_sec,
+            "total_sec": total_sec,
         }
         enriched.append(item)
         if is_active and active_round is None:
@@ -108,22 +112,25 @@ def analyze_stats(stats_resp: dict[str, Any], team_name: str = "") -> dict[str, 
     for key, r in realms_raw.items():
         players = list(r.get("players") or [])
         players.sort(key=lambda p: float(p.get("score", 0)), reverse=True)
+        realm_players = [
+            {
+                "rank": i,
+                "player": p.get("player", ""),
+                "score": p.get("score", 0),
+                "attempt": p.get("attempt", 0),
+                "counters": p.get("counters") or {},
+                "is_us": bool(target_lower and str(p.get("player", "")).lower() == target_lower),
+            }
+            for i, p in enumerate(players, start=1)
+        ]
+        our_realm = next((rp for rp in realm_players if rp["is_us"]), None)
         realms_out.append(
             {
                 "realm": r.get("realm") or key,
                 "game": r.get("game", ""),
                 "startedAt": r.get("startedAt", ""),
-                "players": [
-                    {
-                        "rank": i,
-                        "player": p.get("player", ""),
-                        "score": p.get("score", 0),
-                        "attempt": p.get("attempt", 0),
-                        "counters": p.get("counters") or {},
-                        "is_us": bool(target_lower and str(p.get("player", "")).lower() == target_lower),
-                    }
-                    for i, p in enumerate(players, start=1)
-                ],
+                "our_entry": our_realm,
+                "players": realm_players,
             }
         )
     realms_out.sort(key=lambda x: str(x.get("startedAt", "")), reverse=True)
@@ -131,12 +138,34 @@ def analyze_stats(stats_resp: dict[str, Any], team_name: str = "") -> dict[str, 
     achieves = list(stats_resp.get("achieves") or [])
     achieves.sort(key=lambda a: str(a.get("createdAt", "")), reverse=True)
 
+    leader_score = float(leaderboard[0]["score"]) if leaderboard else 0.0
+    gap_to_leader = None
+    gap_to_above = None
+    above_player = None
+    if our_entry is not None:
+        gap_to_leader = round(leader_score - float(our_entry["score"]), 1)
+        idx_us = our_entry["rank"] - 1
+        if idx_us > 0:
+            above = leaderboard[idx_us - 1]
+            above_player = above["player"]
+            gap_to_above = round(float(above["score"]) - float(our_entry["score"]), 1)
+
     return {
         "our_total": our_entry,
+        "leader_score": leader_score,
+        "gap_to_leader": gap_to_leader,
+        "gap_to_above": gap_to_above,
+        "above_player": above_player,
         "total_players_count": len(leaderboard),
         "leaderboard": leaderboard[:100],
         "realms": realms_out[:10],
-        "achieves": achieves[:30],
+        "achieves": [
+            {
+                **a,
+                "is_us": bool(target_lower and str(a.get("player", "")).lower() == target_lower),
+            }
+            for a in achieves[:30]
+        ],
     }
 
 
