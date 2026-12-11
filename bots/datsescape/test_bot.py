@@ -469,7 +469,10 @@ class DatsEscapeBotTests(unittest.TestCase):
             "mice": [{"id": "m-rec", "position": [100, 100], "facing": "right", "speed": 5, "hp": 25, "pocket": {"coins": 0, "cheese": 0}}],
         }
         cmd, _ = plan_moves_with_paths(st, mem)
-        self.assertEqual(cmd["mice"][0], {"id": "m-rec", "recall": True})
+        # recall — поле верхнего уровня команды (OpenAPI command.Player), не мыши
+        self.assertTrue(cmd.get("recall"))
+        self.assertEqual([c["id"] for c in cmd["mice"]], ["m-rec"])
+        self.assertNotIn("path", cmd["mice"][0])
 
 
 if __name__ == "__main__":

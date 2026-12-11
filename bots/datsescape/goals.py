@@ -182,9 +182,13 @@ def _out_of_time(coins: int, est: int, turn_no: int) -> bool:
     return coins >= 1 and turns_left(turn_no) <= est * TIME_FACTOR + TIME_MARGIN
 
 
+RECALL_MAX_EXCLUSIVE = 3  # отзыв разрешён при числе мышей < 3
+
+
 def squad_recall(mice: list[dict[str, Any]], memory: Any, turn_no: int) -> bool | None:
     """True — отозвать весь отряд; False — не отзывать (legacy-отзыв тоже выключен); None — legacy."""
-    if not mice or len(mice) > 3:
+    # Сервер: "recall needs fewer than 3 active mice" (живой тест test-12), правила говорят <=3 — верим серверу
+    if not mice or len(mice) >= RECALL_MAX_EXCLUSIVE:
         return False
     for m in mice:
         coins, cheese, _ = _coins_cap(m)

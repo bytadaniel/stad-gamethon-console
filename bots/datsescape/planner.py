@@ -956,6 +956,20 @@ def _expected_dash_damage(attacker_pos: Vec2, enemy: dict[str, Any], stop_cell: 
     return 30  # Сбоку
 
 
+def recall_payload(state: dict[str, Any], mice: list[dict[str, Any]]) -> dict[str, Any]:
+    """Отзыв отряда: по OpenAPI `recall` — поле верхнего уровня команды (command.Player), не мыши.
+
+    Живой прогон test-12: {"id", "recall": true} у мыши сервер отверг ("empty command: no mouse paths
+    provided"). Действия мышей при отзыве сервер пропускает, поэтому шлём безобидный поворот на месте.
+    """
+    cmds = [
+        {"id": str(m.get("id")), "facing": str(m.get("facing") or "up")}
+        for m in mice
+        if m.get("id")
+    ]
+    return {"roundId": state.get("roundId", ""), "turnNo": int(state.get("turnNo") or 0), "recall": True, "mice": cmds}
+
+
 def plan_moves_with_paths(
     state: dict[str, Any], memory: MapMemory | None = None
 ) -> tuple[dict[str, Any], dict[str, list[list[int]]]]:
@@ -1057,8 +1071,7 @@ def plan_moves_with_paths(
     # --- E: отзыв всего отряда ---
     squad_recall = goals.squad_recall(mice, memory, turn_no) if flags.evac_goals else None
     if squad_recall:
-        recall_cmds = [{"id": str(m.get("id")), "recall": True} for m in mice if m.get("id")]
-        return {"roundId": state.get("roundId", ""), "turnNo": turn_no, "mice": recall_cmds}, {}
+        return recall_payload(state, mice), {}
 
     for idx_m, m in enumerate(ordered):
         mid = str(m.get("id", ""))
@@ -1126,10 +1139,7 @@ def plan_moves_with_paths(
         has_gear = any(int(eq_map.get(k, 0) or 0) > 0 for k in ("boots", "cap", "armor", "belt"))
         # Отзыв единственной пустой смертельно раненой мыши далеко от выхода ради быстрого респавна отряда
         if squad_recall is None and len(mice) == 1 and hp <= 30 and cheese == 0 and coins == 0 and not has_gear and dist_to_exit > 120:
-            commands.append({"id": mid, "recall": True})
-            reserved_ends.add(pos)
-            stationary_cells.add(pos)
-            continue
+            return recall_payload(state, mice), {}
 
         # Формируем матрицу мягких штрафов для A*
         penalties: dict[Vec2, float] = dict(ball_penalties)

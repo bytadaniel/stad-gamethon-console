@@ -137,7 +137,7 @@ class RecallTests(FlagCase):
     def test_no_recall_cases(self) -> None:
         mem = _mem()
         far = (C + 400, C)
-        self.assertFalse(goals.squad_recall([_mouse(str(i), far, hp=30) for i in range(4)], mem, 200))
+        self.assertFalse(goals.squad_recall([_mouse(str(i), far, hp=30) for i in range(3)], mem, 200))  # сервер: нужно < 3
         self.assertFalse(goals.squad_recall([_mouse("a", far, hp=30), _mouse("b", far, hp=80)], mem, 200))
         self.assertFalse(goals.squad_recall([_mouse("a", far, hp=30, cheese=1)], mem, 200))
         self.assertFalse(goals.squad_recall([_mouse("a", far, hp=30, coins=2)], mem, 200))
@@ -174,7 +174,8 @@ class PlannerIntegrationTests(FlagCase):
             "mice": [_mouse("a", (C + 400, C), hp=40), _mouse("b", (C + 401, C), hp=20)],
         }
         cmd, _ = plan_moves_with_paths(st, MapMemory())
-        self.assertEqual(sorted(c["id"] for c in cmd["mice"] if c.get("recall")), ["a", "b"])
+        self.assertTrue(cmd.get("recall"))  # верхний уровень команды, см. OpenAPI command.Player
+        self.assertEqual(sorted(c["id"] for c in cmd["mice"]), ["a", "b"])
 
     def test_flag_off_keeps_legacy(self) -> None:
         cfg.configure("evac_goals=0")
