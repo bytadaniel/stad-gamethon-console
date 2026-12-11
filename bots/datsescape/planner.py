@@ -106,7 +106,7 @@ def bfs_next_path(
     walls: set[Vec2],
     avoid: set[Vec2],
     known_cells: set[Vec2],
-    max_expansions: int = 1200,
+    max_expansions: int = 8000,
 ) -> list[Vec2]:
     """Ищет кратчайший ортогональный путь от start к goal (или ближайшей к goal клетке)."""
     if start == goal:
@@ -141,6 +141,51 @@ def bfs_next_path(
         return []
     path: list[Vec2] = []
     cur: Vec2 | None = best_node
+    while cur is not None and cur != start:
+        path.append(cur)
+        cur = parent.get(cur)
+    path.reverse()
+    return path
+
+
+def bfs_explore_path(
+    start: Vec2,
+    walls: set[Vec2],
+    avoid: set[Vec2],
+    known_cells: set[Vec2],
+    exit_pos: Vec2,
+    claimed_targets: set[Vec2],
+    max_expansions: int = 8000,
+) -> list[Vec2]:
+    """Одним BFS находит достижимую границу тумана войны с приоритетом движения к exit_pos."""
+    q: deque[tuple[Vec2, int]] = deque([(start, 0)])
+    parent: dict[Vec2, Vec2 | None] = {start: None}
+    candidates: list[tuple[float, Vec2]] = []
+    expansions = 0
+
+    while q and expansions < max_expansions:
+        cur, dist = q.popleft()
+        expansions += 1
+        for dx, dy in ORTHO_STEPS:
+            nxt = (cur[0] + dx, cur[1] + dy)
+            if nxt in parent or nxt in walls or nxt in avoid:
+                continue
+            if nxt not in known_cells:
+                if nxt not in claimed_targets:
+                    score = (dist + 1) + manhattan(nxt, exit_pos) * 1.25
+                    candidates.append((score, nxt))
+                parent[nxt] = cur
+                continue
+            parent[nxt] = cur
+            q.append((nxt, dist + 1))
+
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: item[0])
+    target = candidates[0][1]
+    claimed_targets.add(target)
+    path: list[Vec2] = []
+    cur: Vec2 | None = target
     while cur is not None and cur != start:
         path.append(cur)
         cur = parent.get(cur)
@@ -288,8 +333,10 @@ def plan_moves_with_paths(
         )
         chosen_goal: Vec2 | None = None
 
+        full_path: list[Vec2] = []
         if must_evacuate:
             chosen_goal = memory.exit_pos
+            full_path = bfs_next_path(pos, chosen_goal, memory.walls, mouse_avoid, memory.cells)
         else:
             candidates: list[tuple[float, Vec2]] = []
             for eq_pos, eq_type in memory.equipment.items():
@@ -313,29 +360,19 @@ def plan_moves_with_paths(
                 candidates.sort(key=lambda x: x[0], reverse=True)
                 chosen_goal = candidates[0][1]
                 claimed_targets.add(chosen_goal)
+                full_path = bfs_next_path(pos, chosen_goal, memory.walls, mouse_avoid, memory.cells)
             else:
-                # Исследуем неизвестные клетки на границе карты в сторону центра
-                frontier_unknown: list[Vec2] = []
-                for c in memory.cells:
-                    for dx, dy in ORTHO_STEPS:
-                        nxt = (c[0] + dx, c[1] + dy)
-                        if (
-                            nxt not in memory.cells
-                            and nxt not in memory.walls
-                            and nxt not in mouse_avoid
-                            and nxt not in claimed_targets
-                        ):
-                            frontier_unknown.append(nxt)
-                if frontier_unknown:
-                    chosen_goal = min(
-                        frontier_unknown,
-                        key=lambda c: manhattan(pos, c) + manhattan(c, memory.exit_pos) * 0.35,
-                    )
-                    claimed_targets.add(chosen_goal)
-                else:
-                    chosen_goal = memory.exit_pos
+                full_path = bfs_explore_path(
+                    pos,
+                    memory.walls,
+                    mouse_avoid,
+                    memory.cells,
+                    memory.exit_pos,
+                    claimed_targets,
+                )
+                if not full_path:
+                    full_path = bfs_next_path(pos, memory.exit_pos, memory.walls, mouse_avoid, memory.cells)
 
-        full_path = bfs_next_path(pos, chosen_goal, memory.walls, mouse_avoid, memory.cells)
         step_path = full_path[:speed]
 
         # Не заканчиваем путь на клетке, уже занятой другой своей мышью
