@@ -123,8 +123,10 @@ def plan_turn(mice: List[Dict[str, Any]], memory: Any, turn_no: int) -> ColumnPl
         (m for m in rest if _pocket(m)[1] > 0),
         key=lambda m: (-_hp(m), _scout_key(m, exit_pos)),
     )
-    if not kept and not pool and len(by_id) == 1:
-        pool = list(by_id.values())  # одиночке некого прикрывать — он сам себе разведчик
+    if not kept and not pool:
+        # Нет ни полного HP, ни сыра: без разведчика отряд стоит на месте (живой прогон test-12).
+        # Разведчиком становится самая здоровая мышь; при HP <= 50 без сыра hp_policy всё равно запретит туман.
+        pool = sorted(by_id.values(), key=lambda m: (-_hp(m), _scout_key(m, exit_pos)))
     for m in pool:
         if len(kept) >= n_scouts:
             break

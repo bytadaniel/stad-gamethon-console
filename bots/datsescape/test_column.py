@@ -58,15 +58,16 @@ class ScoutSelectionTests(ColumnTestBase):
         mice = [mouse("a", (0, 0)), mouse("b", (1, 0), hp=100), mouse("c", (2, 0))]
         self.assertEqual(column.plan_turn(mice, mem, 3).scouts, ["c"])
 
-    def test_no_full_hp_picks_healthiest_with_cheese_else_none(self) -> None:
+    def test_no_full_hp_picks_healthiest_with_cheese_else_healthiest(self) -> None:
         mem = self._mem()
         mice = [mouse("a", (0, 0), hp=90), mouse("b", (1, 0), hp=70, cheese=1), mouse("c", (2, 0), hp=60, cheese=2)]
         self.assertEqual(column.plan_turn(mice, mem, 1).scouts, ["b"])
         mem2 = self._mem()
         mice = [mouse("a", (0, 0), hp=90), mouse("b", (1, 0), hp=70)]
         plan = column.plan_turn(mice, mem2, 1)
-        self.assertEqual(plan.scouts, [])
-        self.assertEqual(plan.followers, {"a", "b"})
+        # Без полного HP и без сыра разведчик — самая здоровая мышь (иначе отряд стоит, живой test-12)
+        self.assertEqual(plan.scouts, ["a"])
+        self.assertEqual(plan.followers, {"b"})
 
     def test_two_scouts_for_big_squad(self) -> None:
         mem = self._mem()
