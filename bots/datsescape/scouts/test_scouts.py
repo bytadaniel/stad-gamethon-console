@@ -358,6 +358,68 @@ class RushTests(unittest.TestCase):
         moving = [c for c in payload["mice"] if c.get("path")]
         self.assertTrue(moving)
 
+    # --- живой test-18: ведомые у спавна упёрлись друг в друга и сгорели в зоне спавна ---
+    @staticmethod
+    def _apply(payload, positions):
+        """Последовательное выполнение команд, как на сервере: шаг в занятую клетку — столкновение."""
+        pos = dict(positions)
+        hits = []
+        for c in payload["mice"]:
+            for q in map(tuple, c.get("path") or ()):
+                if q in {p for i, p in pos.items() if i != c["id"]}:
+                    hits.append((c["id"], q))
+                    break
+                pos[c["id"]] = q
+        return pos, hits
+
+    def test_adjacent_followers_do_not_deadlock(self):
+        s = ScoutsStrategy(rcfg())
+        s.k.safe.update({(x, 20) for x in range(2, 15)})
+        mice = [mouse("a", (12, 20)), mouse("b", (3, 20)), mouse("c", (13, 20)), mouse("d", (4, 20))]
+        st = gap_state(9, mice, known_to=14)
+        payload, _ = s.plan(st, MapMemory())
+        self.assertEqual(s.roles["b"], RUSH_FOLLOWER)
+        self.assertEqual(s.roles["d"], RUSH_FOLLOWER)
+        cmds = {c["id"]: c for c in payload["mice"]}
+        self.assertTrue(cmds["b"].get("path") and cmds["d"].get("path"), cmds)
+        start = {m["id"]: tuple(m["position"]) for m in mice}
+        end, hits = self._apply(payload, start)
+        self.assertEqual(hits, [])
+        self.assertNotEqual(end["b"], start["b"])
+        self.assertNotEqual(end["d"], start["d"])
+
+    def test_followers_leave_spawn_even_if_leaders_gone(self):
+        s = ScoutsStrategy(rcfg())
+        mem = MapMemory()
+        spawn = [(4, 5), (5, 5), (4, 6), (5, 6)]
+        mice = [mouse(i, p) for i, p in zip("abcd", spawn)]
+        s.plan(open_state(1, mice), mem)
+        self.assertIsNotNone(s.k.exp_spawn)
+        # Ход 9: ведущие (a, c) ушли далеко, ведомые (b, d) стоят рядом у спавна.
+        mice = [mouse("a", (9, 9)), mouse("b", (4, 6)), mouse("c", (9, 3)), mouse("d", (4, 5))]
+        payload, _ = s.plan(open_state(9, mice), mem)
+        cmds = {c["id"]: c for c in payload["mice"]}
+        start = {m["id"]: tuple(m["position"]) for m in mice}
+        end, hits = self._apply(payload, start)
+        self.assertEqual(hits, [])
+        for mid in ("b", "d"):
+            self.assertTrue(cmds[mid].get("path"), cmds[mid])
+            self.assertLess(s.k.dist_to_center(end[mid]), s.k.dist_to_center(start[mid]), mid)
+
+    def test_spawn_bounce_marks_halo(self):
+        s = ScoutsStrategy(rcfg())
+        mem = MapMemory()
+        s.plan(open_state(5, [mouse("a", (5, 5))]), mem)
+        s.k.sent_paths["a"] = [(6, 5), (7, 5)]
+        st = open_state(6, [mouse("a", (5, 5))])
+        st["moves"] = [{"mouseId": "a", "action": "move", "steps": 0, "reason": "spawn", "position": [5, 5]}]
+        s.plan(st, mem)
+        self.assertIn((6, 5), s.k.spawn_blocks)
+        self.assertIn((7, 6), s.k.spawn_halo)
+        cost = s._rush_cost("a")
+        self.assertIsNone(cost((6, 5)))
+        self.assertGreater(cost((7, 6)), cost((3, 9)))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -84,6 +85,7 @@ class ScoutsStrategy:
 
     # ================================================================= entry
     def plan(self, state: dict[str, Any], memory: MapMemory) -> tuple[dict[str, Any], dict[str, list[list[int]]]]:
+        self.t0 = time.perf_counter()
         memory.update(state)  # общая память: лут, мешки с погибших
         k = self.k
         k.update(state)
@@ -101,6 +103,13 @@ class ScoutsStrategy:
             for m in mice
         ]
         self.positions_raw = {str(m["id"]): pt(m["position"]) for m in mice}
+        # Сколько ходов подряд мышь не сдвинулась (сторож от взаимных блокировок).
+        last = getattr(self, "last_pos", {})
+        prev_still = getattr(self, "still", {})
+        self.still = {
+            mid: (prev_still.get(mid, 0) + 1 if last.get(mid) == p else 0) for mid, p in self.positions_raw.items()
+        }
+        self.last_pos = dict(self.positions_raw)
         alive = {i.id for i in infos}
         self.explore = {mid: t for mid, t in self.explore.items() if mid in alive}
         self.goals = {}
@@ -116,6 +125,8 @@ class ScoutsStrategy:
         self.positions = {str(m["id"]): pt(m["position"]) for m in mice}
         self.mice_by_id = {str(m["id"]): m for m in mice}
         self.reserved_ends: set[Vec2] = set()
+        self.emitted: set[str] = set()
+        self.intended: dict[str, list[Vec2]] = {}
         self.claimed: set[Vec2] = set()
         self.probe_cells: set[Vec2] = set()
         self.turns_left = self.cfg.round_turns - turn
@@ -140,7 +151,8 @@ class ScoutsStrategy:
             default=None,
         )
         n_probes = sum(1 for r in self.roles.values() if r == PROBE)
-        self.probe_budget = max(3000, self.cfg.search_expansions // max(1, n_probes))
+        # Один A* сквозь туман на 6000 раскрытий — 100-150 мс; держим не больше половины общего бюджета.
+        self.probe_budget = max(1500, min(self.cfg.search_expansions // 2, self.cfg.search_expansions // max(1, n_probes)))
 
         commands: list[dict[str, Any]] = []
         bot_paths: dict[str, list[list[int]]] = {}
@@ -162,6 +174,13 @@ class ScoutsStrategy:
             self._emit(m, self._plan_mouse(m, role), commands, bot_paths)
         return self._payload(state, commands), bot_paths
 
+    def _budget(self, n: int) -> int:
+        """Бюджет поиска с оглядкой на время хода: после plan_soft_ms крупные поиски урезаются
+        (оставшиеся мыши идут по более коротким планам, ход не опаздывает)."""
+        if (time.perf_counter() - getattr(self, "t0", 0.0)) * 1000.0 < self.cfg.plan_soft_ms:
+            return n
+        return max(400, n // 8)
+
     def _emit(
         self,
         m: dict[str, Any],
@@ -172,6 +191,7 @@ class ScoutsStrategy:
         """Записывает команду мыши: резерв конечной клетки, отправленный путь (для разбора moves)."""
         mid = str(m["id"])
         pos = self.positions[mid]
+        self.emitted.add(mid)
         if cmd is None:
             cmd = self._idle(m)
         if "path" in cmd:
@@ -277,37 +297,115 @@ class ScoutsStrategy:
         commands: list[dict[str, Any]] = []
         bot_paths: dict[str, list[list[int]]] = {}
         # Сначала ведущие и одиночки: ведомому нужны их зарезервированные концы.
-        mice.sort(key=lambda m: (self.roles.get(str(m["id"])) == RUSH_FOLLOWER, str(m["id"])))
+        # Внутри очереди — сначала передние (ближе к центру): ходы выполняются по порядку команд,
+        # и задний не упирается в ещё не ушедшего переднего.
+        mice.sort(key=lambda m: (
+            self.roles.get(str(m["id"])) == RUSH_FOLLOWER,
+            self.k.dist_to_center(self.positions[str(m["id"])]),
+            str(m["id"]),
+        ))
+        by_id = {str(m["id"]): m for m in mice}
+        done: set[str] = set()
         for m in mice:
-            self._emit(m, self._rush_mouse(m), commands, bot_paths)
+            mid = str(m["id"])
+            if mid in done:
+                continue
+            cmd = self._rush_mouse(m)
+            mate = self._mate_in_way(mid, cmd)
+            if mate is not None:
+                # Ведущий разворачивается (откат из тупика), а ведомый уже стоит на его пути:
+                # меняем их ролями — ведомый и так впереди, без встречного разъезда в коридоре.
+                ms = self.groups[self.group_of[mid]]
+                ms.remove(mate)
+                ms.insert(0, mate)
+                self.roles[mate], self.roles[mid] = RUSH_LEADER, RUSH_FOLLOWER
+                self.rush_cache.pop(mid, None)
+                self.explore.pop(mid, None)
+                self.goals.pop(mid, None)
+                self.swaps = getattr(self, "swaps", 0) + 1
+                self._emit(by_id[mate], self._rush_mouse(by_id[mate]), commands, bot_paths)
+                done.add(mate)
+                cmd = self._rush_mouse(m)
+            self._emit(m, cmd, commands, bot_paths)
+            done.add(mid)
+        memory.mouse_roles = dict(self.roles)
         return self._payload(state, commands), bot_paths
+
+    def _mate_in_way(self, mid: str, cmd: dict[str, Any] | None) -> str | None:
+        """Ведомый своей группы на отправленном пути ведущего (кроме случая «ведущий хрупкий,
+        ведомый здоровый» — там ведущим уже назначен здоровый, он обходит)."""
+        if self.roles.get(mid) != RUSH_LEADER or (cmd and "target" in cmd):
+            return None
+        # Намеченный путь (до обрезки у занятой клетки): ведомый мог его и перекрыть.
+        cells = set(self.intended.get(mid) or ())
+        hp = lambda i: int((self.mice_by_id.get(i) or {}).get("hp") or 0)
+        for other in self.groups.get(self.group_of.get(mid, -1), ())[1:]:
+            if self.positions.get(other) in cells:
+                if hp(other) <= self.cfg.fragile_hp < hp(mid):
+                    return None
+                return other
+        return None
 
     def _rush_mouse(self, m: dict[str, Any]) -> dict[str, Any] | None:
         cfg = self.cfg
         mid = str(m["id"])
         pos = self.positions[mid]
         if int(m.get("hp") or 0) <= cfg.rush_heal_hp and mouse_cheese(m) > 0 and pos not in self.sweep_hard:
-            return {"id": mid, "heal": 2 if mouse_cheese(m) >= 2 else 1}
+            if not self._leaving_spawn(pos):
+                return {"id": mid, "heal": 2 if mouse_cheese(m) >= 2 else 1}
         if cfg.dash_attack:
             cmd = self._dash(m)
             if cmd is not None:
                 return cmd
         if self.roles.get(mid) == RUSH_FOLLOWER:
-            cmd = self._rush_follow(m)
+            # У спавна (в бою — сток HP) и после застревания ведомый не ждёт ведущего, а идёт сам.
+            if not self._leaving_spawn(pos) and self.still.get(mid, 0) < cfg.rush_stall_turns:
+                cmd = self._rush_follow(m)
+                if cmd is not None and (cmd.get("path") or "heal" in cmd or "target" in cmd):
+                    return cmd
+                if cmd is not None and not self._leader_away(mid):
+                    return cmd  # стоит прямо за ведущим — оглядывается, это нормально
+            cmd = self._rush_lead(m)
+            return cmd if cmd is not None else self._rush_follow(m)
+        if self.still.get(mid, 0) >= cfg.rush_stall_turns + 1:
+            # Ведущий/одиночка стоит: кэш пути, видимо, упирается в мышь/границу — разведка вместо A*.
+            self.rush_cache.pop(mid, None)
+            cmd = self._explore(m)
             if cmd is not None:
                 return cmd
         return self._rush_lead(m)
 
+    def _leaving_spawn(self, pos: Vec2) -> bool:
+        """Мышь ещё в зоне спавна, а поход уже идёт: в бою там с ~12-го хода сток 10 HP/ход."""
+        k, cfg = self.k, self.cfg
+        sp = k.exp_spawn
+        if sp is None or k.expedition_turn < cfg.spawn_exit_turn:
+            return False
+        return max(abs(pos[0] - sp[0]), abs(pos[1] - sp[1])) <= cfg.spawn_exit_radius
+
+    def _leader_away(self, mid: str) -> bool:
+        g = self.groups.get(self.group_of.get(mid, -1)) or []
+        lpos = self.positions.get(g[0]) if g else None
+        pos = self.positions[mid]
+        return lpos is None or manhattan(lpos, pos) > max(1, self.cfg.rush_follow_gap) + 2
+
     def _rush_follow(self, m: dict[str, Any]) -> dict[str, Any] | None:
         """Ведомый идёт за ведущим только по пройденным (безопасным) клеткам, на rush_follow_gap позади.
-        Ведущий наступит на люк — ведомый продолжит рядом, уже зная люк. None — дороги нет, идёт сам."""
+        Ведущий наступит на люк — ведомый продолжит рядом, уже зная люк. None — дороги нет, идёт сам.
+        Клетки, где стоят другие наши мыши, непроходимы: ходы выполняются по очереди команд."""
         mid = str(m["id"])
         pos = self.positions[mid]
         leader = self.groups[self.group_of[mid]][0]
         lpos = self.positions.get(leader)
         if lpos is None or leader == mid:
             return None
-        res = search(pos, self._carrier_cost, target=lpos, max_expansions=self.cfg.rush_follow_expansions)
+        occ = self._occupied(mid) - {lpos}
+        safe_cost = self._carrier_cost
+
+        def cost(c: Vec2) -> Optional[float]:
+            return None if c in occ else safe_cost(c)
+
+        res = search(pos, cost, target=lpos, max_expansions=self.cfg.rush_follow_expansions)
         if lpos not in res.dist:
             return None
         path = res.path_to(lpos)
@@ -329,7 +427,7 @@ class ScoutsStrategy:
         if path is None:
             res = None
             if k.turn - self.rush_fail.get(mid, -(10**9)) >= cfg.rush_fail_turns:
-                res = search(pos, cost, target=k.center, max_expansions=self.probe_budget,
+                res = search(pos, cost, target=k.center, max_expansions=self._budget(self.probe_budget),
                              weight=cfg.rush_weight_pct / 100.0)
                 if k.center in res.dist:
                     path = res.path_to(k.center)
@@ -349,7 +447,7 @@ class ScoutsStrategy:
                         self.rush_cache[mid] = (ep, k.turn - max(0, cfg.rush_replan_turns - 2))
                     return cmd
                 if res is None:
-                    res = search(pos, cost, target=k.center, max_expansions=self.probe_budget,
+                    res = search(pos, cost, target=k.center, max_expansions=self._budget(self.probe_budget),
                                  weight=cfg.rush_weight_pct / 100.0)
                 path = res.path_to(res.best)
         if path:
@@ -371,12 +469,23 @@ class ScoutsStrategy:
         dead_k = float(cfg.rush_dead_cost)
         wrong = self._wrong_side(mid)
         side_k = cfg.rush_flank_pct / 100.0
+        occ = self._occupied(mid)
+        occ_k = float(cfg.occupied_cost)
+        safe = k.safe
+        halo, halo_k = k.spawn_halo, float(cfg.spawn_halo_cost)
+        unwalked = 1.0 + cfg.rush_unwalked_pct / 100.0
+        fog += unwalked - 1.0
 
         def cost(c: Vec2) -> Optional[float]:
             if c in walls or c in spawn_blocks or c in hatches or c in teleports:
                 return None
-            if c in floor:
+            if c in occ:
+                return occ_k  # другая мышь стоит: в коридоре шириной 2 обходим сбоку
+            if c in safe:
                 base = 1.0
+            elif c in floor:
+                # Непройденный пол — возможный люк: из двух полос коридора берём пройденную.
+                base = unwalked
             elif in_disc(c):
                 base = fog
             else:
@@ -390,6 +499,8 @@ class ScoutsStrategy:
                 base += 4.0
             if c in rails:
                 base += 1.0
+            if halo and c in halo:
+                base += halo_k
             if c in dead:
                 base += dead_k
             v = visits.get(c)
@@ -563,7 +674,7 @@ class ScoutsStrategy:
         cost = self._probe_cost(mid)
         path = self._cached_probe_path(mid, pos, cost)
         if path is None:
-            res = search(pos, cost, target=k.center, max_expansions=self.probe_budget, weight=1.5)
+            res = search(pos, cost, target=k.center, max_expansions=self._budget(self.probe_budget), weight=1.5)
             if k.center not in res.dist and mode >= 1:
                 # До выхода поиск не дотянулся: вместо «клетки, ближайшей к центру по прямой»
                 # (это и есть ловушка-карман, где зонд топчется) — исследуем лучшую ветку.
@@ -580,7 +691,12 @@ class ScoutsStrategy:
         return self._follow(m, path, forbid_end=self._probe_forbid)
 
     # ================================================================= maze exploration
-    def _explore(self, m: dict[str, Any]) -> dict[str, Any] | None:
+    def _explore(
+        self,
+        m: dict[str, Any],
+        accept: Callable[[Vec2, float], bool] | None = None,
+        max_dist: float = INF,
+    ) -> dict[str, Any] | None:
         """Разведка как исследование лабиринта, а не прямой A* сквозь туман.
 
         - Цель — клетка границы (известный пол рядом с неизвестным). Пройденное известно целиком
@@ -601,7 +717,8 @@ class ScoutsStrategy:
         res = search(
             pos,
             self._probe_cost(mid, known_only=True),
-            max_expansions=min(self.probe_budget, cfg.explore_expansions),
+            max_dist=max_dist,
+            max_expansions=self._budget(min(self.probe_budget, cfg.explore_expansions)),
         )
 
         cur = self.explore.get(mid)
@@ -630,6 +747,8 @@ class ScoutsStrategy:
             if c not in k.frontier or c in k.dead or c in self.sweep_hard:
                 continue
             if bad.get(c, -1) > k.turn:
+                continue
+            if accept is not None and not accept(c, d):
                 continue
             # Путь считаем в ходах: 1 шаг и 5 шагов стоят одинаково один ход, поэтому
             # предпочтительна граница, до которой дойдём на полной скорости (не ползём по клетке).
@@ -689,6 +808,15 @@ class ScoutsStrategy:
             used.add(cur)
         return out
 
+    def _occupied(self, mid: str) -> set[Vec2]:
+        """Клетки, где в момент нашего хода будет стоять другая мышь: концы уже спланированных
+        и текущие позиции ещё не спланированных (ход выполняется в порядке команд)."""
+        out = set(self.reserved_ends)
+        for other, p in self.positions.items():
+            if other != mid and other not in self.emitted:
+                out.add(p)
+        return out
+
     def _cached_probe_path(self, mid: str, pos: Vec2, cost, cache=None, max_age: int = 4) -> list[Vec2] | None:
         """Остаток прошлого пути зонда, если он свежий и всё ещё проходим."""
         cached = (self.probe_cache if cache is None else cache).get(mid)
@@ -702,6 +830,9 @@ class ScoutsStrategy:
             return None
         if any(cost(c) is None or c in self.sweep_hard for c in rest):
             return None
+        occ = self._occupied(mid)
+        if any(c in occ for c in rest[:6]):
+            return None  # впереди встала другая мышь — перестроим путь в обход
         return rest
 
     def _carrier(self, m: dict[str, Any]) -> dict[str, Any] | None:
@@ -710,14 +841,17 @@ class ScoutsStrategy:
         pos = self.positions[mid]
         coins = mouse_coins(m)
         coin_cap, _ = pocket_caps(m)
-        res = self._safe_search(m)
-        exit_cell = self._reachable_exit(res)
-        exit_d = res.dist.get(exit_cell, INF) if exit_cell else INF
+        # Лут — в пределах крюка (локальная Дейкстра), выход — A* по безопасному слою: полная заливка
+        # слоя на каждого носильщика стоила ~100 мс на мышь, когда слой разрастается.
+        res = self._safe_search(m, max_dist=self.cfg.loot_detour)
+        ex = self._safe_exit_search(m)
+        exit_cell = self._reachable_exit(ex)
+        exit_d = ex.dist.get(exit_cell, INF) if exit_cell else INF
 
         late = self.turns_left <= exit_d + self.cfg.evac_time_margin
         if exit_cell and (coins >= self.cfg.evac_coins or coins >= coin_cap or late):
             self.goals[mid] = list(exit_cell)
-            return self._follow(m, res.path_to(exit_cell))
+            return self._follow(m, ex.path_to(exit_cell))
 
         behind = self.frontier_d is not None and k.dist_to_center(pos) - self.frontier_d > self.cfg.lag
         detour = 8 if behind else self.cfg.loot_detour
@@ -726,8 +860,8 @@ class ScoutsStrategy:
             return cmd
         if exit_cell:  # лута больше нет, маршрут есть — уходим с тем, что есть
             self.goals[mid] = list(exit_cell)
-            return self._follow(m, res.path_to(exit_cell))
-        cmd = self._advance(m, res)
+            return self._follow(m, ex.path_to(exit_cell))
+        cmd = self._advance(m, self._safe_search(m))
         if cmd is None and coins == 0:
             # Безопасный слой кончился, а терять нечего — не ждём зондов, разведываем сами.
             cmd = self._explore(m)
@@ -746,12 +880,12 @@ class ScoutsStrategy:
         last[mid] = pos
         self._retreat_still, self._retreat_last = still, last
 
-        res = self._safe_search(m)
-        exit_cell = self._reachable_exit(res)
+        ex = self._safe_exit_search(m)
+        exit_cell = self._reachable_exit(ex)
         if exit_cell:
             self.goals[mid] = list(exit_cell)
-            return self._follow(m, res.path_to(exit_cell))
-        cmd = self._advance(m, res)
+            return self._follow(m, ex.path_to(exit_cell))
+        cmd = self._advance(m, self._safe_search(m))
         if still[mid] >= self.RETREAT_STUCK_RELEASE and (cmd is None or not cmd.get("path")):
             return self._probe(m)  # по безопасному слою идти некуда — пробиваемся к центру как зонд
         return cmd
@@ -762,7 +896,16 @@ class ScoutsStrategy:
             self.positions[str(m["id"])],
             self._carrier_cost,
             max_dist=max_dist,
-            max_expansions=self.cfg.search_expansions,
+            max_expansions=self._budget(self.cfg.search_expansions),
+        )
+
+    def _safe_exit_search(self, m: dict[str, Any]):
+        """A* до выхода только по безопасному слою (для эвакуации)."""
+        return search(
+            self.positions[str(m["id"])],
+            self._carrier_cost,
+            target=self.k.center,
+            max_expansions=self._budget(self.cfg.search_expansions),
         )
 
     def _carrier_cost(self, c: Vec2) -> Optional[float]:
@@ -799,11 +942,17 @@ class ScoutsStrategy:
             c for c, (key, raw) in self.memory.equipment.items() if key == "bags" and int(raw.get("coins", 1) or 0) > 0
         }
 
+        occ = self._occupied(mid)
+        occ_k = float(self.cfg.occupied_cost)
+        halo, halo_k = k.spawn_halo, float(self.cfg.spawn_halo_cost)
+
         def cost(c: Vec2) -> Optional[float]:
             if c in walls or c in spawn_blocks or c in hatches or c in teleports:
                 return None
             if c in hard:
                 return 60.0
+            if c in occ:
+                return occ_k
             if c in safe:
                 base = 1.0
             elif c in floor:
@@ -820,6 +969,8 @@ class ScoutsStrategy:
                 base += 6.0
             if c in rails:
                 base += 2.0
+            if halo and c in halo:
+                base += halo_k
             if c in probe_cells:
                 base += 1.5  # разводим зонды по разным коридорам
             if c in trail:
@@ -930,6 +1081,13 @@ class ScoutsStrategy:
         speed = max(1, int(m.get("speed") or 5))
         coins = mouse_coins(m)
         prefix = path[:speed]
+        self.intended[mid] = prefix
+        # Ходы выполняются в порядке команд: клетка другой нашей мыши — столкновение, режем до неё.
+        occ = self._occupied(mid)
+        for i, c in enumerate(prefix):
+            if c in occ:
+                prefix = prefix[:i]
+                break
         pos = self.positions.get(mid)
         here_threat = pos in self.enemy_threat
         # Первый проход: не заканчиваем ход в зоне рывка врага. Второй — можно (с монетами — нет),

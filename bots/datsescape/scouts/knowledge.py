@@ -133,6 +133,21 @@ class Knowledge:
     def is_blocked(self, c: Vec2) -> bool:
         return c in self.walls or c in self.spawn_blocks
 
+    @property
+    def spawn_halo(self) -> set[Vec2]:
+        """Клетки в пределах 2 (Чебышёв) от известных входов в чужой спавн (reason=spawn).
+        Сервер отбивает весь край чужой зоны, а мы узнаём её по одной клетке за отскок:
+        без ореола путь упирается в соседнюю клетку того же края (живой test-18)."""
+        n = len(self.spawn_blocks)
+        if getattr(self, "_halo_n", -1) != n:
+            halo: set[Vec2] = set()
+            for bx, by in self.spawn_blocks:
+                for dx in range(-2, 3):
+                    for dy in range(-2, 3):
+                        halo.add((bx + dx, by + dy))
+            self._halo, self._halo_n = halo, n
+        return self._halo
+
     def is_trap(self, c: Vec2) -> bool:
         return c in self.hatches or c in self.teleports
 
