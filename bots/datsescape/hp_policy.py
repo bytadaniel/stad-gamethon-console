@@ -2,18 +2,113 @@
 
 Хуки вызываются планировщиком только при включённом флаге.
 Возврат None означает «нет мнения» — работает legacy-логика планировщика.
+
+Факты игры: максимум 100 HP; люк снимает 50, шар 75; кусок сыра +50 (с потолком 100),
+при лечении тратятся ВСЕ заказанные куски; шапка (cap) полностью поглощает один удар.
+
+Уровни здоровья (по тому, что убивает следующим ударом):
+  * hp > BALL_DMG (75)          — OK: переживёт и люк, и шар. Ничего не меняем.
+  * HATCH_DMG < hp <= BALL_DMG  — WOUNDED: шар убьёт, люк нет. Лечимся только если это дёшево
+    (потеря <= TOPUP_MAX_WASTE HP сыра), если сыра с запасом (после лечения останется кусок
+    на «аварию у люка») или рядом враги. Иначе держим кусок: после люка (hp-50) он даст
+    полный эффект без потерь. Шары видимы и обходятся пакетом B; люки скрыты, поэтому
+    1 кусок «под люк» ценнее, чем 25 HP запаса против шара. Туман умеренно дороже.
+  * hp <= HATCH_DMG (50)        — CRITICAL: следующий люк убьёт. С сыром лечимся сразу ровно
+    нужным числом кусков (чтобы стать > 75, т.е. пережить любой удар): hp 26..50 -> 1,
+    hp <= 25 -> 2. Без сыра (и без шапки) — RETREAT: в туман не ходим вообще
+    (forbid_fog), а по известным клеткам — с сильным предпочтением проверенных.
+Шапка сдвигает мышь на уровень вверх в стоимостях (переживёт следующий удар), но лечение
+при hp <= 50 всё равно делается — при hp 26..50 один кусок тратится без потерь.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+MAX_HP = 100
+CHEESE_HEAL = 50        # HP за кусок
+HATCH_DMG = 50          # скрытый люк
+BALL_DMG = 75           # катящийся шар
+TOPUP_MAX_WASTE = 10    # WOUNDED: лечимся 1 куском, если «сгорит» не больше 10 HP (hp <= 60)
+
+# Множители стоимостей пути (умножаем то, что уже выставил пакет C — не перезаписываем)
+WOUNDED_FOG_MULT = 1.35     # 1.22 -> ~1.65
+WOUNDED_KNOWN_MULT = 1.15   # 1.0 -> 1.15 (safe 0.72 не трогаем)
+CRITICAL_FOG_MIN = 40.0     # туман почти как стена (обход ~40 клеток дешевле шага в туман)
+CRITICAL_KNOWN_MULT = 1.5   # непроверенная известная клетка ~2x дороже проверенной
+UNVERIFIED_PENALTY = 0.8    # CRITICAL: доп. штраф непройденной клетки (BFS: 1.8 против 1.0)
+
+
+def _hp(mouse: dict[str, Any]) -> int:
+    return int(mouse.get("hp", MAX_HP) or 0)
+
+
+def _cheese(mouse: dict[str, Any]) -> int:
+    pocket = mouse.get("pocket") or {}
+    return int(pocket.get("cheese", 0) or 0) if isinstance(pocket, dict) else 0
+
+
+def _has_cap(mouse: dict[str, Any]) -> bool:
+    eq = mouse.get("equipment") or {}
+    return isinstance(eq, dict) and int(eq.get("cap", 0) or 0) > 0
+
+
+def pieces_needed(hp: int, cheese: int) -> int:
+    """Минимум кусков, чтобы hp стал > BALL_DMG (пережить любой удар), но не больше, чем есть."""
+    if hp >= MAX_HP or cheese <= 0:
+        return 0
+    n = 0
+    while hp + n * CHEESE_HEAL <= BALL_DMG:
+        n += 1
+    return max(1, min(n, cheese))
+
+
+def is_retreat(mouse: dict[str, Any]) -> bool:
+    """RETREAT: следующий люк смертелен, лечиться нечем, шапки нет — в туман не ходить."""
+    return _hp(mouse) <= HATCH_DMG and _cheese(mouse) <= 0 and not _has_cap(mouse)
+
 
 def heal_command(mouse: dict[str, Any], enemies_visible: bool) -> dict[str, Any] | bool | None:
     """{"id", "heal": n} — лечиться; False — явно не лечиться; None — legacy-правило."""
-    return None
+    hp = _hp(mouse)
+    cheese = _cheese(mouse)
+    mid = str(mouse.get("id", ""))
+    if hp >= MAX_HP or cheese <= 0 or not mid:
+        return False
+    if hp <= HATCH_DMG:
+        return {"id": mid, "heal": pieces_needed(hp, cheese)}
+    if hp <= BALL_DMG:
+        cheap = hp + CHEESE_HEAL - MAX_HP <= TOPUP_MAX_WASTE
+        if cheap or cheese >= 2 or enemies_visible:
+            return {"id": mid, "heal": 1}
+    return False
 
 
 def adjust_costs(costs: Any, mouse: dict[str, Any]) -> None:
     """Меняет PathCosts мыши на месте (риск тумана от HP, запрет тумана)."""
-    return None
+    hp = _hp(mouse)
+    cap = _has_cap(mouse)
+    if hp > BALL_DMG or (hp > HATCH_DMG and cap):
+        return  # OK: без изменений (legacy-стоимости)
+    if hp > HATCH_DMG or cap:  # WOUNDED (или CRITICAL под шапкой)
+        costs.fog *= WOUNDED_FOG_MULT
+        costs.known *= WOUNDED_KNOWN_MULT
+        return
+    costs.fog = max(costs.fog * WOUNDED_FOG_MULT, CRITICAL_FOG_MIN)
+    costs.known *= CRITICAL_KNOWN_MULT
+    if _cheese(mouse) <= 0:
+        costs.forbid_fog = True
+
+
+def adjust_penalties(penalties: dict[Any, float], mouse: dict[str, Any], memory: Any) -> None:
+    """CRITICAL без шапки: +UNVERIFIED_PENALTY за каждую известную, но не пройденную клетку.
+
+    Нужен, потому что bfs_known_path (пути к луту/сыру) не различает known/safe в PathCosts,
+    а скрытый люк может лежать в любой непройденной клетке. Штраф действует и в A*, и в BFS.
+    """
+    if _hp(mouse) > HATCH_DMG or _has_cap(mouse):
+        return
+    safe = memory.safe_layer_override if memory.safe_layer_override is not None else memory.verified_safe
+    for c in memory.cells:
+        if c not in safe:
+            penalties[c] = penalties.get(c, 0.0) + UNVERIFIED_PENALTY
