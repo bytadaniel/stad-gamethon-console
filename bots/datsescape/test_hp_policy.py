@@ -128,6 +128,20 @@ class RetreatPlanningTests(FlagsMixin, unittest.TestCase):
         cmd, _ = plan_moves_with_paths(st, MapMemory())
         self.assertNotIn("path", cmd["mice"][0])
 
+    def test_retreat_released_after_standing_still(self) -> None:
+        # Живой test-13: после рестарта (пустая память) мышь в RETREAT стояла вечно.
+        config.configure("all=0,hp_policy=1")
+        mem = MapMemory()
+        moved = False
+        for turn in range(40, 40 + hp_policy.RETREAT_STUCK_RELEASE + 3):
+            st = {"roundId": "r-w", "turnNo": turn, "mapSize": [20, 20],
+                  "cells": [[5, 5], [5, 4], [5, 3]], "mice": [_mouse(30)]}
+            cmd, _ = plan_moves_with_paths(st, mem)
+            if "path" in cmd["mice"][0]:
+                moved = True
+                break
+        self.assertTrue(moved)
+
     def state(self, hp: int, cheese: int = 0) -> dict:
         # (5,5) -> влево до (2,5) -> вниз до (2,10) -> вправо до (8,10); прямо вниз — туман
         cells = [[x, 5] for x in range(2, 6)] + [[2, y] for y in range(5, 11)] + [[x, 10] for x in range(2, 9)]

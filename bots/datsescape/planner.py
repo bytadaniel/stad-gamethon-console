@@ -1122,7 +1122,7 @@ def plan_moves_with_paths(
         if flags.trap_layer:
             traps.adjust_costs(costs, m, memory)
         if flags.hp_policy:
-            hp_policy.adjust_costs(costs, m)
+            hp_policy.adjust_costs(costs, m, memory)
         if flags.column:
             column.adjust_costs(column_plan, m, costs, memory)
         path_costs = None if costs == LEGACY_COSTS else costs

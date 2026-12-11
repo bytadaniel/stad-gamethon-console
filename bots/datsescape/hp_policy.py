@@ -84,8 +84,17 @@ def heal_command(mouse: dict[str, Any], enemies_visible: bool) -> dict[str, Any]
     return False
 
 
-def adjust_costs(costs: Any, mouse: dict[str, Any]) -> None:
-    """Меняет PathCosts мыши на месте (риск тумана от HP, запрет тумана)."""
+RETREAT_STUCK_RELEASE = 3  # ходов без движения, после которых RETREAT снова пускает в туман (дорогой)
+
+
+def adjust_costs(costs: Any, mouse: dict[str, Any], memory: Any = None) -> None:
+    """Меняет PathCosts мыши на месте (риск тумана от HP, запрет тумана).
+
+    RETREAT без известного пути к выходу превращался в вечное ожидание (живой test-13:
+    мышь с 5 монетами и HP 50 простояла 30+ ходов после рестарта бота с пустой памятью).
+    Поэтому после RETREAT_STUCK_RELEASE ходов на месте туман снова разрешён — но по цене
+    CRITICAL_FOG_MIN, т.е. только если по известным клеткам дороги нет.
+    """
     hp = _hp(mouse)
     cap = _has_cap(mouse)
     if hp > BALL_DMG or (hp > HATCH_DMG and cap):
@@ -97,7 +106,11 @@ def adjust_costs(costs: Any, mouse: dict[str, Any]) -> None:
     costs.fog = max(costs.fog * WOUNDED_FOG_MULT, CRITICAL_FOG_MIN)
     costs.known *= CRITICAL_KNOWN_MULT
     if _cheese(mouse) <= 0:
-        costs.forbid_fog = True
+        stuck = 0
+        if memory is not None:
+            stuck = int(getattr(memory, "stuck_turns", {}).get(str(mouse.get("id", "")), 0) or 0)
+        if stuck < RETREAT_STUCK_RELEASE:
+            costs.forbid_fog = True
 
 
 def adjust_penalties(penalties: dict[Any, float], mouse: dict[str, Any], memory: Any) -> None:
