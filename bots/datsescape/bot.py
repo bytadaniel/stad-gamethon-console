@@ -15,6 +15,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+import config as bot_config
 from planner import MapMemory, plan_moves_with_paths
 
 
@@ -130,6 +131,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--output", default=os.environ.get("BOT_OUTPUT", "logs/datsescape/datsescape_bot.jsonl"))
     p.add_argument("--max-rps", type=float, default=2.5)
     p.add_argument("--once", action="store_true")
+    p.add_argument(
+        "--flags",
+        default=os.environ.get("DATS_FLAGS", ""),
+        help="переключатели поведения, напр. 'all=0' (legacy) или 'ball_rails=0'",
+    )
     return p.parse_args(argv)
 
 
@@ -157,6 +163,7 @@ def resolve_active_round_name(
 
 
 def run_bot(args: argparse.Namespace) -> None:
+    bot_config.configure(getattr(args, "flags", ""))
     token = resolve_token(args)
     client = KeepAliveClient(args.host, token)
     limiter = RateLimiter(args.max_rps)
@@ -165,7 +172,11 @@ def run_bot(args: argparse.Namespace) -> None:
     last_acted_turn: int | None = None
     last_round_id: str = ""
 
-    print(f"[DatsEscape Bot] host={args.host} output={out_path} max_rps={args.max_rps}", flush=True)
+    print(
+        f"[DatsEscape Bot] host={args.host} output={out_path} max_rps={args.max_rps} "
+        f"flags={bot_config.flags_dict()}",
+        flush=True,
+    )
 
     while True:
         try:
@@ -211,6 +222,8 @@ def run_bot(args: argparse.Namespace) -> None:
             state_for_log["bot_paths"] = bot_paths
             state_for_log["bot_roles"] = dict(memory.mouse_roles)
             state_for_log["bot_generation"] = memory.generation
+            state_for_log["bot_flags"] = bot_config.flags_dict()
+            state_for_log["bot_calc_ms"] = round(calc_ms, 1)
             append_jsonl(out_path, state_for_log)
             if isinstance(turn_no, int):
                 last_acted_turn = turn_no

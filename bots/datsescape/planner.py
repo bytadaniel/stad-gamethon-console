@@ -21,11 +21,37 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 import heapq
 import math
 from typing import Any
 
+try:  # пакетный и скриптовый запуск
+    from . import balls, column, goals, hp_policy, traps
+    from . import config as cfg
+except ImportError:  # pragma: no cover
+    import balls  # type: ignore[no-redef]
+    import column  # type: ignore[no-redef]
+    import config as cfg  # type: ignore[no-redef]
+    import goals  # type: ignore[no-redef]
+    import hp_policy  # type: ignore[no-redef]
+    import traps  # type: ignore[no-redef]
+
 Vec2 = tuple[int, int]
+
+
+@dataclass
+class PathCosts:
+    """Стоимости шага для A*/BFS. Значения по умолчанию = legacy-поведение."""
+
+    highway: float = 0.58
+    safe: float = 0.72
+    known: float = 1.0
+    fog: float = 1.22
+    forbid_fog: bool = False  # True: в туман (неизвестные клетки) не ходить вообще
+
+
+LEGACY_COSTS = PathCosts()
 
 DIRS: dict[str, Vec2] = {
     "up": (0, -1),
@@ -97,6 +123,7 @@ class MapMemory:
         self.cells: set[Vec2] = set()
         self.walls: set[Vec2] = set()
         self.verified_safe: set[Vec2] = set()
+        self.safe_layer_override: set[Vec2] | None = None  # C: подменяет verified_safe в A*
         self.highway_cells: set[Vec2] = set()
         self.best_progress_cell: Vec2 | None = None
         self.spawn_origin: Vec2 | None = None
@@ -488,11 +515,17 @@ def bfs_known_path(
     known_cells: set[Vec2],
     penalties: dict[Vec2, float] | None = None,
     max_expansions: int = 8000,
+    costs: PathCosts | None = None,
 ) -> list[Vec2]:
-    """Ищет кратчайший путь от start к goal (или ближайшей точке) по известным клеткам."""
+    """Ищет кратчайший путь от start к goal (или ближайшей точке) по известным клеткам.
+
+    costs=None — legacy (шаг 1.0 везде, один шаг в туман разрешён).
+    """
     if start == goal:
         return []
     pens = penalties or {}
+    forbid_fog = bool(costs and costs.forbid_fog)
+    fog_step = costs.fog if costs else 1.0
     heap: list[tuple[float, float, Vec2]] = [(float(manhattan(start, goal)), 0.0, start)]
     g_score: dict[Vec2, float] = {start: 0.0}
     parent: dict[Vec2, Vec2 | None] = {start: None}
@@ -516,9 +549,10 @@ def bfs_known_path(
             nxt = (cur[0] + dx, cur[1] + dy)
             if nxt in walls or nxt in avoid:
                 continue
-            if known_cells and nxt not in known_cells and cur not in known_cells:
+            in_fog = bool(known_cells) and nxt not in known_cells
+            if in_fog and (forbid_fog or cur not in known_cells):
                 continue
-            ng = cur_g + 1.0 + pens.get(nxt, 0.0)
+            ng = cur_g + (fog_step if in_fog else 1.0) + pens.get(nxt, 0.0)
             if ng < g_score.get(nxt, float("inf")):
                 g_score[nxt] = ng
                 parent[nxt] = cur
@@ -557,6 +591,7 @@ def astar_optimistic_path(
     safe_cells: set[Vec2] | None = None,
     highway_cells: set[Vec2] | None = None,
     max_expansions: int = 5000,
+    costs: PathCosts | None = None,
 ) -> tuple[list[Vec2], bool, int]:
     """Optimistic A*: магистраль=0.58, безопасные тропы=0.72, открытая=1.0, туман=1.22."""
     start_h = manhattan(start, goal)
@@ -565,6 +600,7 @@ def astar_optimistic_path(
     pens = penalties or {}
     safe = safe_cells or set()
     highway = highway_cells or set()
+    c = costs or LEGACY_COSTS
     heap: list[tuple[float, float, Vec2]] = [(float(start_h), 0.0, start)]
     g_score: dict[Vec2, float] = {start: 0.0}
     parent: dict[Vec2, Vec2 | None] = {start: None}
@@ -590,13 +626,15 @@ def astar_optimistic_path(
             if nxt in walls or nxt in avoid:
                 continue
             if nxt in highway:
-                step_cost = 0.58
+                step_cost = c.highway
             elif nxt in safe:
-                step_cost = 0.72
+                step_cost = c.safe
             elif not known_cells or nxt in known_cells:
-                step_cost = 1.0
+                step_cost = c.known
+            elif c.forbid_fog:
+                continue
             else:
-                step_cost = 1.22
+                step_cost = c.fog
             step_cost += pens.get(nxt, 0.0)
             ng = cur_g + step_cost
             if ng < g_score.get(nxt, float("inf")):
@@ -683,6 +721,7 @@ def _choose_inward_path(
     blocked_targets: set[Vec2],
     turn_no: int = 0,
     force_frontier: bool = False,
+    costs: PathCosts | None = None,
 ) -> list[Vec2]:
     """Двухфазный навигатор: A* по магистрали к центру -> стабилизированный Ring-Breaker Frontier."""
     # Проверяем сохранённую цель фронтира, чтобы мыши не срывались в пинг-понг каждый ход
@@ -705,6 +744,7 @@ def _choose_inward_path(
             hard_avoid,
             memory.cells,
             penalties=penalties,
+            costs=costs,
         )
         if locked_path:
             claimed_targets.add(locked[0])
@@ -720,8 +760,9 @@ def _choose_inward_path(
             hard_avoid | blocked_targets,
             memory.cells,
             penalties=penalties,
-            safe_cells=memory.verified_safe,
+            safe_cells=memory.safe_layer_override if memory.safe_layer_override is not None else memory.verified_safe,
             highway_cells=memory.highway_cells,
+            costs=costs,
         )
         start_h = manhattan(pos, memory.exit_pos)
         # Если дошли до выхода или заметно приблизились — используем A* по магистрали
@@ -729,7 +770,7 @@ def _choose_inward_path(
             return path
 
     # Фаза B: мышь упёрлась в длинную стену кольца или зациклилась — ищем ворота и фиксируем цель на 5 ходов
-    frontier = bfs_ring_breaker_frontier(
+    frontier = [] if (costs and costs.forbid_fog) else bfs_ring_breaker_frontier(
         pos,
         memory.walls,
         hard_avoid,
@@ -751,8 +792,9 @@ def _choose_inward_path(
         hard_avoid,
         memory.cells,
         penalties=penalties,
-        safe_cells=memory.verified_safe,
+        safe_cells=memory.safe_layer_override if memory.safe_layer_override is not None else memory.verified_safe,
         highway_cells=memory.highway_cells,
+        costs=costs,
     )
     return path
 
@@ -912,21 +954,40 @@ def plan_moves_with_paths(
     if memory is None:
         memory = MapMemory()
     memory.update(state)
+    flags = cfg.FLAGS
 
     mice = state.get("mice") or []
     enemies = state.get("enemy") or []
     turn_no = int(state.get("turnNo") or 0)
+    if flags.trap_layer:
+        traps.on_update(state, memory)
 
-    hard_balls, soft_balls = _ball_danger_zones(state, memory)
-    active_pits = {
-        p for p, trig in memory.known_pits.items() if turn_no >= trig + 5
-    }
-    active_teleports = {
-        p for p, trig in memory.known_teleports.items() if turn_no >= trig + 5
-    }
-    inactive_traps = {
-        p for p, trig in memory.known_traps.items() if turn_no < trig + 5
-    }
+    # --- B: шары ---
+    ball_danger = balls.danger(state, memory, turn_no) if flags.ball_rails else None
+    if ball_danger is not None:
+        hard_balls, soft_balls = set(ball_danger.hard), set(ball_danger.soft)
+        ball_penalties = dict(ball_danger.penalties)
+        ball_no_stop = set(ball_danger.no_stop)
+    else:
+        hard_balls, soft_balls = _ball_danger_zones(state, memory)
+        ball_penalties = {c: 10.0 for c in memory.ball_lanes}
+        ball_no_stop = set()
+
+    # --- C: ловушки ---
+    trap_state = traps.trap_sets(memory, turn_no) if flags.trap_layer else None
+    if trap_state is not None:
+        active_pits, active_teleports, inactive_traps = trap_state
+    else:
+        active_pits = {
+            p for p, trig in memory.known_pits.items() if turn_no >= trig + 5
+        }
+        active_teleports = {
+            p for p, trig in memory.known_teleports.items() if turn_no >= trig + 5
+        }
+        inactive_traps = {
+            p for p, trig in memory.known_traps.items() if turn_no < trig + 5
+        }
+    memory.safe_layer_override = traps.safe_cells(memory) if flags.trap_layer else None
     hard_avoid = active_pits | active_teleports | hard_balls
 
     # Враги по каждой видящей мыши + зоны угрозы боеспособных врагов
@@ -974,6 +1035,13 @@ def plan_moves_with_paths(
     bot_paths: dict[str, list[list[int]]] = {}
     memory.mouse_roles = {}
     role_profiles = _compute_role_profiles(ordered, memory, turn_no)
+    column_plan = column.plan_turn(ordered, memory, turn_no) if flags.column else None
+
+    # --- E: отзыв всего отряда ---
+    squad_recall = goals.squad_recall(mice, memory, turn_no) if flags.evac_goals else None
+    if squad_recall:
+        recall_cmds = [{"id": str(m.get("id")), "recall": True} for m in mice if m.get("id")]
+        return {"roundId": state.get("roundId", ""), "turnNo": turn_no, "mice": recall_cmds}, {}
 
     for idx_m, m in enumerate(ordered):
         mid = str(m.get("id", ""))
@@ -1006,8 +1074,27 @@ def plan_moves_with_paths(
         eq_map = m.get("equipment") if isinstance(m.get("equipment"), dict) else {}
         dash_cd = int(m.get("dashCooldown") or m.get("attackCooldown") or 0)
 
+        # --- A: лечение ---
+        heal_cmd = hp_policy.heal_command(m, bool(enemies_by_mouse.get(mid))) if flags.hp_policy else None
+        if heal_cmd is not None:
+            if heal_cmd:
+                commands.append(heal_cmd)
+                reserved_ends.add(pos)
+                stationary_cells.add(pos)
+                continue
+
+        # Стоимости пути для этой мыши (C -> A -> D)
+        costs = PathCosts()
+        if flags.trap_layer:
+            traps.adjust_costs(costs, m, memory)
+        if flags.hp_policy:
+            hp_policy.adjust_costs(costs, m)
+        if flags.column:
+            column.adjust_costs(column_plan, m, costs, memory)
+        path_costs = None if costs == LEGACY_COSTS else costs
+
         # 1. Лечение: 75 HP сносит 1 шар, поэтому лечимся при hp <= 75 заранее
-        if hp <= 75 and cheese > 0:
+        if heal_cmd is None and hp <= 75 and cheese > 0:
             heal_amt = 2 if (hp <= 25 and cheese >= 2 and (coins >= 1 or bool(enemies_by_mouse.get(mid)))) else 1
             commands.append({"id": mid, "heal": heal_amt})
             reserved_ends.add(pos)
@@ -1017,16 +1104,14 @@ def plan_moves_with_paths(
         dist_to_exit = manhattan(pos, memory.exit_pos)
         has_gear = any(int(eq_map.get(k, 0) or 0) > 0 for k in ("boots", "cap", "armor", "belt"))
         # Отзыв единственной пустой смертельно раненой мыши далеко от выхода ради быстрого респавна отряда
-        if len(mice) == 1 and hp <= 30 and cheese == 0 and coins == 0 and not has_gear and dist_to_exit > 120:
+        if squad_recall is None and len(mice) == 1 and hp <= 30 and cheese == 0 and coins == 0 and not has_gear and dist_to_exit > 120:
             commands.append({"id": mid, "recall": True})
             reserved_ends.add(pos)
             stationary_cells.add(pos)
             continue
 
         # Формируем матрицу мягких штрафов для A*
-        penalties: dict[Vec2, float] = {}
-        for c in memory.ball_lanes:
-            penalties[c] = penalties.get(c, 0.0) + 10.0
+        penalties: dict[Vec2, float] = dict(ball_penalties)
         for c in soft_balls:
             penalties[c] = penalties.get(c, 0.0) + 14.0
         for c in inactive_traps:
@@ -1091,6 +1176,7 @@ def plan_moves_with_paths(
                         memory.cells,
                         penalties=penalties,
                         max_expansions=450,
+                        costs=path_costs,
                     )
                     full = [*to_stop, ep] if (to_stop and to_stop[-1] == stop_cell) else []
                 if full and len(full) <= dash_range + 1:
@@ -1105,7 +1191,8 @@ def plan_moves_with_paths(
 
         # 3. Выбор цели с интерполяцией ролей: Эвакуация / Death-Drop / Лут / Магистраль к центру
         is_near_exit = dist_to_exit <= 55
-        must_evacuate = (
+        evac_decision = goals.must_evacuate(m, memory, turn_no) if flags.evac_goals else None
+        must_evacuate = evac_decision if evac_decision is not None else (
             coins >= coin_cap
             or (coins >= 2 and is_near_exit)
             or (coins >= 1 and turn_no >= 790)
@@ -1132,6 +1219,9 @@ def plan_moves_with_paths(
             fill_ratio = coins / max(1, coin_cap)
             base_dev = 3.0 if "PATH" in role and fill_ratio < 0.2 else (4.0 + r_weights["loot"] * 14.0 * (1.0 - fill_ratio * 0.55))
             max_loot_dist = int(round(max(2.0, min(22.0, base_dev))))
+        detour = goals.max_loot_detour(m, memory, turn_no, must_evacuate) if flags.evac_goals else None
+        if detour is not None:
+            max_loot_dist = detour
 
         full_path: list[Vec2] = []
         if is_oscillating or memory.stuck_turns.get(mid, 0) >= 3:
@@ -1146,6 +1236,7 @@ def plan_moves_with_paths(
                 mouse_failed | recent_set,
                 turn_no=turn_no,
                 force_frontier=True,
+                costs=path_costs,
             )
             # Аварийный прыжок через телепорт, если мышь застряла в закрытом кольце без другого прохода
             if not full_path and active_teleports:
@@ -1156,7 +1247,7 @@ def plan_moves_with_paths(
                     memory.walls,
                     base_avoid_without_tp,
                     memory.cells,
-                    penalties=penalties,
+                    penalties=penalties, costs=path_costs
                 )
                 if not full_path and manhattan(pos, nearest_tp) == 1 and nearest_tp not in memory.walls:
                     full_path = [nearest_tp]
@@ -1200,11 +1291,12 @@ def plan_moves_with_paths(
                 claimed_targets.add(opportunistic_goal)
                 memory.last_goal[mid] = opportunistic_goal
                 full_path = bfs_known_path(
-                    pos, opportunistic_goal, memory.walls, mouse_hard_avoid, memory.cells, penalties=penalties
+                    pos, opportunistic_goal, memory.walls, mouse_hard_avoid, memory.cells, penalties=penalties, costs=path_costs
                 )
             else:
                 full_path = _choose_inward_path(
-                    pos, mid, memory, mouse_hard_avoid, penalties, claimed_targets, mouse_failed, turn_no=turn_no
+                    pos, mid, memory, mouse_hard_avoid, penalties, claimed_targets, mouse_failed, turn_no=turn_no,
+                    costs=path_costs,
                 )
                 if full_path:
                     memory.last_goal[mid] = full_path[-1]
@@ -1261,7 +1353,7 @@ def plan_moves_with_paths(
                 claimed_targets.add(chosen_goal)
                 memory.last_goal[mid] = chosen_goal
                 full_path = bfs_known_path(
-                    pos, chosen_goal, memory.walls, mouse_hard_avoid, memory.cells, penalties=penalties
+                    pos, chosen_goal, memory.walls, mouse_hard_avoid, memory.cells, penalties=penalties, costs=path_costs
                 )
             else:
                 full_path = _choose_inward_path(
@@ -1274,6 +1366,7 @@ def plan_moves_with_paths(
                     mouse_failed,
                     turn_no=turn_no,
                     force_frontier=("SCOUT" in role and turn_no % 6 == 0),
+                    costs=path_costs,
                 )
                 if full_path:
                     memory.last_goal[mid] = full_path[-1]
@@ -1290,7 +1383,7 @@ def plan_moves_with_paths(
                     break
 
         other_waiting = {p for oid, p in all_positions.items() if oid != mid}
-        blocked_stops = reserved_ends | other_waiting | stationary_cells | enemy_positions | hard_balls
+        blocked_stops = reserved_ends | other_waiting | stationary_cells | enemy_positions | hard_balls | ball_no_stop
 
         # Гарантируем подбор полезного лута вдоль маршрута (остановка на клетке лута)
         if not stopped_on_exit:
