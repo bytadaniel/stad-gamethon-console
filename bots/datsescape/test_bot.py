@@ -8,6 +8,7 @@ BOT_DIR = Path(__file__).resolve().parent
 if str(BOT_DIR) not in sys.path:
     sys.path.insert(0, str(BOT_DIR))
 
+import config as bot_config  # noqa: E402
 from planner import MapMemory, plan_moves_with_paths  # noqa: E402
 
 
@@ -371,6 +372,10 @@ class DatsEscapeBotTests(unittest.TestCase):
         self.assertEqual(path[-1], [404, 300])
 
     def test_assigns_squad_roles_and_increments_generations(self) -> None:
+        # legacy-роли PATHFINDER/SCOUT/...: колонна (D) меняет метки на SCOUT/FOLLOWER
+        saved_column = bot_config.FLAGS.column
+        bot_config.FLAGS.column = False
+        self.addCleanup(setattr, bot_config.FLAGS, "column", saved_column)
         mem = MapMemory()
         cells = [[x, 300] for x in range(100, 120)]
         mice = [
@@ -419,6 +424,10 @@ class DatsEscapeBotTests(unittest.TestCase):
         self.assertEqual(cmd["mice"][0]["path"][-1], [450, 403])
 
     def test_leader_invariant_keeps_pathfinder_when_all_have_coins(self) -> None:
+        # legacy-роли PATHFINDER/SCOUT/...: колонна (D) меняет метки на SCOUT/FOLLOWER
+        saved_column = bot_config.FLAGS.column
+        bot_config.FLAGS.column = False
+        self.addCleanup(setattr, bot_config.FLAGS, "column", saved_column)
         mem = MapMemory()
         cells = [[x, 150] for x in range(540, 560)]
         mice = [
