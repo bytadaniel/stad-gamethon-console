@@ -343,7 +343,7 @@ class DatsEscapeBotTests(unittest.TestCase):
 
     def test_remembers_dropped_bag_when_ally_dies_in_fog(self) -> None:
         mem = MapMemory()
-        cells_turn1 = [[x, 300] for x in range(400, 412)]
+        cells_turn1 = [[x, 300] for x in range(400, 452)] + [[450, y] for y in range(300, 452)]
         st1 = {
             "roundId": "r-bag",
             "turnNo": 10,
@@ -355,7 +355,7 @@ class DatsEscapeBotTests(unittest.TestCase):
             ],
         }
         plan_moves_with_paths(st1, mem)
-        # На 11 ходу m-dead умерла, и её клетка [404, 300] скрылась из обзора m-ally
+        # На 11 ходу m-dead умерла, и её клетка [404, 300] скрылась из обзора m-ally (путь в центр уже найден — Фаза 2)
         st2 = {
             "roundId": "r-bag",
             "turnNo": 11,
@@ -377,13 +377,22 @@ class DatsEscapeBotTests(unittest.TestCase):
             {"id": f"m-{i}", "position": [100 + i, 300], "facing": "right", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 0}}
             for i in range(4)
         ]
+        # Фаза 1: путь до (450, 450) ещё не найден — все работают только на поиск пути (PATHFINDER)
         st1 = {"roundId": "r-gen", "turnNo": 1, "mapSize": [900, 900], "cells": cells, "mice": mice}
         plan_moves_with_paths(st1, mem)
         self.assertEqual(mem.generation, 1)
+        self.assertFalse(mem.exit_route_ready)
+        self.assertEqual(set(mem.mouse_roles.values()), {"PATHFINDER"})
+
+        # Фаза 2: путь к выходу проложен (клетки достигают 450, 450) — включаются 4 роли отряда
+        bridge_cells = cells + [[x, 300] for x in range(120, 451)] + [[450, y] for y in range(300, 451)]
+        st_ready = {"roundId": "r-gen", "turnNo": 5, "mapSize": [900, 900], "cells": bridge_cells, "mice": mice}
+        plan_moves_with_paths(st_ready, mem)
+        self.assertTrue(mem.exit_route_ready)
         self.assertEqual(set(mem.mouse_roles.values()), {"PATHFINDER", "SCOUT", "GUARDIAN", "CARRIER"})
 
         # Отряд погиб (mice=[]) и заспавнился на новом месте — поколение стало 2
-        st_dead = {"roundId": "r-gen", "turnNo": 20, "mapSize": [900, 900], "cells": cells, "mice": []}
+        st_dead = {"roundId": "r-gen", "turnNo": 20, "mapSize": [900, 900], "cells": bridge_cells, "mice": []}
         plan_moves_with_paths(st_dead, mem)
         st_respawn = {
             "roundId": "r-gen",
@@ -460,7 +469,328 @@ class DatsEscapeBotTests(unittest.TestCase):
             "mice": [{"id": "m-rec", "position": [100, 100], "facing": "right", "speed": 5, "hp": 25, "pocket": {"coins": 0, "cheese": 0}}],
         }
         cmd, _ = plan_moves_with_paths(st, mem)
-        self.assertEqual(cmd["mice"][0], {"id": "m-rec", "recall": True})
+        self.assertTrue(cmd.get("recall"))
+        self.assertTrue(cmd["mice"][0].get("path"))
+
+    def test_gang_kill_focus_fires_isolated_enemy_with_distinct_stops(self) -> None:
+        mem = MapMemory()
+        mem.round_id = "r-gang"
+        mem.exit_route_ready = True
+        cells = [[x, y] for x in range(495, 506) for y in range(495, 506)]
+        st = {
+            "roundId": "r-gang",
+            "turnNo": 120,
+            "mapSize": [900, 900],
+            "cells": cells,
+            "mice": [
+                {"id": "m-back", "position": [496, 500], "facing": "right", "speed": 5, "hp": 70, "pocket": {"coins": 1, "cheese": 0}},
+                {"id": "m-side", "position": [500, 497], "facing": "down", "speed": 5, "hp": 80, "pocket": {"coins": 1, "cheese": 0}},
+                {"id": "m-front", "position": [503, 500], "facing": "left", "speed": 5, "hp": 80, "pocket": {"coins": 1, "cheese": 0}},
+            ],
+            "enemy": [
+                {"id": "e-solo", "position": [500, 500], "facing": "right", "hp": 100, "seenBy": ["m-back", "m-side", "m-front"], "immunityTurns": 0}
+            ],
+        }
+        cmd, _ = plan_moves_with_paths(st, mem)
+        dashes = [c for c in cmd["mice"] if c.get("target") == "e-solo"]
+        self.assertEqual(len(dashes), 3)
+        stops = {tuple(d["path"][-2]) for d in dashes}
+        self.assertEqual(stops, {(499, 500), (500, 499), (501, 500)})
+
+    def test_gang_kill_uses_boost_for_finishing_dash_when_far(self) -> None:
+        mem = MapMemory()
+        mem.round_id = "r-gang-boost"
+        mem.exit_route_ready = True
+        cells = [[x, y] for x in range(495, 503) for y in range(488, 503)]
+        st = {
+            "roundId": "r-gang-boost",
+            "turnNo": 130,
+            "mapSize": [900, 900],
+            "cells": cells,
+            "mice": [
+                {"id": "m-back", "position": [497, 500], "facing": "right", "speed": 5, "hp": 90, "pocket": {"coins": 1, "cheese": 0}},
+                {"id": "m-boost", "position": [500, 489], "facing": "down", "speed": 5, "hp": 100, "pocket": {"coins": 1, "cheese": 1}},
+            ],
+            "enemy": [
+                {"id": "e-solo", "position": [500, 500], "facing": "right", "hp": 80, "seenBy": ["m-back", "m-boost"], "immunityTurns": 0}
+            ],
+        }
+        cmd, _ = plan_moves_with_paths(st, mem)
+        by_id = {c["id"]: c for c in cmd["mice"]}
+        self.assertEqual(by_id["m-back"].get("target"), "e-solo")
+        self.assertEqual(by_id["m-boost"].get("target"), "e-solo")
+        self.assertTrue(by_id["m-boost"].get("boost"))
+
+    def test_gang_does_not_swarm_when_enemy_has_allies_nearby(self) -> None:
+        mem = MapMemory()
+        cells = [[x, y] for x in range(495, 506) for y in range(495, 506)]
+        st = {
+            "roundId": "r-no-gang",
+            "turnNo": 140,
+            "mapSize": [900, 900],
+            "cells": cells,
+            "mice": [
+                {"id": "m-1", "position": [497, 500], "facing": "right", "speed": 5, "hp": 80, "pocket": {"coins": 2, "cheese": 0}},
+                {"id": "m-2", "position": [500, 497], "facing": "down", "speed": 5, "hp": 80, "pocket": {"coins": 2, "cheese": 0}},
+            ],
+            "enemy": [
+                {"id": "e-1", "position": [500, 500], "facing": "right", "hp": 80, "seenBy": ["m-1", "m-2"], "immunityTurns": 0},
+                {"id": "e-2", "position": [502, 501], "facing": "left", "hp": 100, "seenBy": ["m-1"], "immunityTurns": 0},
+                {"id": "e-3", "position": [501, 502], "facing": "up", "hp": 100, "seenBy": ["m-2"], "immunityTurns": 0},
+            ],
+        }
+        cmd, _ = plan_moves_with_paths(st, mem)
+        self.assertFalse(any(c.get("target") for c in cmd["mice"]))
+
+    def test_recall_does_not_create_phantom_bag_and_never_triggers_with_coins(self) -> None:
+        mem = MapMemory()
+        # 1. Мышь с монетой при HP=25 не должна отзываться (иначе лут сгорит)
+        st_with_coin = {
+            "roundId": "r-rec-loot",
+            "turnNo": 200,
+            "mapSize": [900, 900],
+            "cells": [[100, 100], [101, 100]],
+            "mice": [{"id": "m-loot", "position": [100, 100], "facing": "right", "speed": 5, "hp": 25, "pocket": {"coins": 1, "cheese": 0}}],
+        }
+        cmd1, _ = plan_moves_with_paths(st_with_coin, mem)
+        self.assertFalse(cmd1["mice"][0].get("recall"))
+
+        # 2. После отзыва пустой мыши с сыром не должен создаваться фантомный мешок на месте отзыва
+        mem2 = MapMemory()
+        st_empty = {
+            "roundId": "r-rec-empty",
+            "turnNo": 200,
+            "mapSize": [900, 900],
+            "cells": [[100, 100]],
+            "mice": [{"id": "m-empty", "position": [100, 100], "facing": "right", "speed": 5, "hp": 25, "pocket": {"coins": 0, "cheese": 0}}],
+        }
+        cmd2, _ = plan_moves_with_paths(st_empty, mem2)
+        self.assertTrue(cmd2.get("recall"))
+        self.assertTrue(cmd2["mice"][0].get("path"))
+        st_next = {
+            "roundId": "r-rec-empty",
+            "turnNo": 201,
+            "mapSize": [900, 900],
+            "cells": [[50, 50]],
+            "mice": [],
+        }
+        plan_moves_with_paths(st_next, mem2)
+        self.assertNotIn((100, 100), mem2.equipment)
+
+    def test_role_prefers_matching_equipment_and_reserves_cheese(self) -> None:
+        from planner import _equipment_role_score
+
+        # GUARDIAN предпочитает armor, CARRIER — belts, PATHFINDER/SCOUT — boots/caps
+        self.assertGreater(_equipment_role_score("armors", "GUARDIAN"), _equipment_role_score("belts", "GUARDIAN"))
+        self.assertGreater(_equipment_role_score("belts", "CARRIER"), _equipment_role_score("armors", "CARRIER"))
+        self.assertGreater(_equipment_role_score("boots", "PATHFINDER"), _equipment_role_score("belts", "PATHFINDER"))
+
+        # Мышь с 0 сыра даже при 100 HP и 1 монете в Фазе 2 подберёт близкий сыр на пути к центру
+        mem = MapMemory()
+        mem.round_id = "r-ch"
+        mem.exit_route_ready = True
+        cells = [[450, y] for y in range(400, 451)] + [[451, 405], [452, 405]]
+        st = {
+            "roundId": "r-ch",
+            "turnNo": 100,
+            "mapSize": [900, 900],
+            "cells": cells,
+            "cheese": [[452, 405, 1]],
+            "mice": [{"id": "m-c", "position": [450, 405], "facing": "down", "speed": 5, "hp": 100, "pocket": {"coins": 1, "cheese": 0}}],
+        }
+        cmd, _ = plan_moves_with_paths(st, mem)
+        self.assertEqual(cmd["mice"][0]["path"][-1], [452, 405])
+
+    def test_phase1_ignores_side_coins_until_exit_route_found(self) -> None:
+        mem = MapMemory()
+        cells = [[x, 100] for x in range(100, 115)] + [[100, y] for y in range(100, 112)]
+        # Монета далеко в стороне назад ([100, 104]), выход (450, 450) ещё не найден
+        st = {
+            "roundId": "r-p1",
+            "turnNo": 20,
+            "mapSize": [900, 900],
+            "cells": cells,
+            "coins": [[100, 100, 3]],
+            "mice": [{"id": "m-p1", "position": [103, 100], "facing": "right", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 1}}],
+        }
+        cmd, _ = plan_moves_with_paths(st, mem)
+        path = cmd["mice"][0]["path"]
+        self.assertFalse(mem.exit_route_ready)
+        # Идёт вперёд к центру (x > 103), а не разворачивается назад за боковой монетой [100, 100]
+        self.assertGreater(path[-1][0], 103)
+
+    def test_fragile_mouse_without_cap_avoids_unverified_cells(self) -> None:
+        mem = MapMemory()
+        mem.round_id = "r-frag"
+        # Две дороги в сторону выхода (450, 450): x=440 — непроверенная (1 шаг), x=441 — verified_safe
+        cells = [[x, y] for x in (440, 441) for y in range(420, 430)]
+        for y in range(420, 430):
+            mem.verified_safe.add((441, y))
+        st = {
+            "roundId": "r-frag",
+            "turnNo": 50,
+            "mapSize": [900, 900],
+            "cells": cells,
+            "mice": [
+                {"id": "m-fragile", "position": [440, 420], "facing": "down", "speed": 5, "hp": 50, "pocket": {"coins": 0, "cheese": 0}},
+                {"id": "m-tank", "position": [441, 428], "facing": "down", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 1}},
+            ],
+        }
+        cmd, _ = plan_moves_with_paths(st, mem)
+        by_id = {c["id"]: c for c in cmd["mice"]}
+        # Раненая 50 HP без каски обязана уйти на проверенную тропу x=441, а не идти по непроверенной x=440
+        self.assertTrue(all(pt[0] == 441 for pt in by_id["m-fragile"]["path"]))
+
+    def test_hydrate_from_jsonl_restores_pits_across_restarts(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_p = Path(tmp) / "round.jsonl"
+            f1 = {
+                "roundId": "r-hyd",
+                "turnNo": 10,
+                "mapSize": [900, 900],
+                "cells": [[x, 400] for x in range(400, 406)],
+                "mice": [{"id": "m1", "position": [400, 400], "facing": "right", "speed": 5, "hp": 100}],
+                "bot_paths": {"m1": [[400, 400], [401, 400], [402, 400]]},
+            }
+            f2 = {
+                "roundId": "r-hyd",
+                "turnNo": 11,
+                "mapSize": [900, 900],
+                "cells": [[x, 400] for x in range(400, 406)],
+                "moves": [{"mouseId": "m1", "reason": "trap", "steps": 1, "position": [401, 400]}],
+                "mice": [{"id": "m1", "position": [401, 400], "facing": "right", "speed": 5, "hp": 50}],
+            }
+            log_p.write_text(json.dumps(f1) + "\n" + json.dumps(f2) + "\n", encoding="utf-8")
+
+            mem_new = MapMemory()
+            restored = mem_new.hydrate_from_jsonl(log_p, "r-hyd")
+            self.assertEqual(restored, 2)
+            self.assertIn((401, 400), mem_new.known_pits)
+
+    def test_breaks_wide_corridor_pendulum_and_avoids_dead_end_astar(self) -> None:
+        mem = MapMemory()
+        # Уже открытый тупиковый карман (340, 350..360) ближе к (450, 450), но за стеной y=361 тупик,
+        # а реальный выход в туман находится сверху справа (x=341, y=350)
+        cells = [[340, y] for y in range(350, 361)]
+        walls = [[339, y] for y in range(350, 362)] + [[341, y] for y in range(351, 362)] + [[340, 349], [340, 361]]
+        # Прогоняем 10 ходов широкого маятника (уникальных точек > 4, так что старый len(set)<=4 не срабатывал!)
+        osc_positions = [
+            [340, 350], [340, 353], [340, 356], [340, 359], [340, 360],
+            [340, 357], [340, 354], [340, 351], [340, 353], [340, 350],
+        ]
+        cmd = {}
+        for idx, pos in enumerate(osc_positions, start=1):
+            st = {
+                "roundId": "r-pendulum",
+                "turnNo": idx,
+                "mapSize": [900, 900],
+                "cells": cells,
+                "walls": walls,
+                "mice": [{"id": "m-p", "position": pos, "facing": "down", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 1}}],
+            }
+            cmd, _ = plan_moves_with_paths(st, mem)
+        dest = cmd["mice"][0]["path"][-1]
+        # Не должен идти обратно вниз в уже открытый тупик [340, 360] — должен пойти вправо к [341, 350]
+        self.assertEqual(dest, [341, 350])
+
+    def test_phase1_recalls_immediately_when_squad_reduced_to_last_mouse(self) -> None:
+        mem = MapMemory()
+        cells = [[x, 100] for x in range(100, 115)]
+        st_squad = {
+            "roundId": "r-solo-rec",
+            "turnNo": 10,
+            "mapSize": [900, 900],
+            "cells": cells,
+            "mice": [
+                {"id": f"m-{i}", "position": [100 + i, 100], "facing": "right", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 0}}
+                for i in range(4)
+            ],
+        }
+        plan_moves_with_paths(st_squad, mem)
+        # Потеряли 3 из 4 мышей, осталась последняя (даже на 100 HP) далеко от выхода — recall ради 10 свежих
+        st_one = {
+            "roundId": "r-solo-rec",
+            "turnNo": 25,
+            "mapSize": [900, 900],
+            "cells": cells,
+            "mice": [
+                {"id": "m-0", "position": [112, 100], "facing": "right", "speed": 5, "hp": 100, "pocket": {"coins": 1, "cheese": 0}}
+            ],
+        }
+        cmd, _ = plan_moves_with_paths(st_one, mem)
+        self.assertTrue(cmd.get("recall"))
+        self.assertTrue(cmd["mice"][0].get("path"))
+
+    def test_new_generation_routes_to_existing_deep_drill_via_ring(self) -> None:
+        mem = MapMemory()
+        # Поколение 1 уже пробурило глубокий прорыв к центру в [330, 380] (d=190 от 450,450)
+        old_cells = [[330, y] for y in range(380, 405)]
+        st_old = {
+            "roundId": "r-ring-reuse",
+            "turnNo": 50,
+            "mapSize": [900, 900],
+            "cells": old_cells,
+            "mice": [{"id": "m-old", "position": [330, 380], "facing": "down", "speed": 5, "hp": 100}],
+        }
+        plan_moves_with_paths(st_old, mem)
+        # Поколение 1 погибло, Поколение 2 заспавнилось сбоку на [150, 380] (d=370)
+        plan_moves_with_paths({"roundId": "r-ring-reuse", "turnNo": 55, "mapSize": [900, 900], "cells": old_cells, "mice": []}, mem)
+        new_cells = [[x, 380] for x in range(150, 165)]
+        st_new = {
+            "roundId": "r-ring-reuse",
+            "turnNo": 60,
+            "mapSize": [900, 900],
+            "cells": new_cells,
+            "mice": [{"id": "m-new", "position": [150, 380], "facing": "right", "speed": 5, "hp": 100}],
+        }
+        cmd, _ = plan_moves_with_paths(st_new, mem)
+        dest = cmd["mice"][0]["path"][-1]
+        # Идёт по кольцу строго к старому бурению [330, 380] (вправо по x > 150, без лишнего увода вниз)
+        self.assertGreater(dest[0], 150)
+        self.assertEqual(dest[1], 380)
+
+    def test_fragile_mouse_avoids_stepping_into_enemy_dash_range(self) -> None:
+        mem = MapMemory()
+        mem.round_id = "r-evade"
+        # Раненая 50 HP мышь на [430, 420] идёт к выходу (450, 450). Впереди на [430, 424] враг с CD=0,
+        # а справа на x=435 есть безопасный обход в сторону выхода.
+        cells = [[x, y] for x in range(429, 442) for y in range(419, 435)]
+        for x in range(429, 442):
+            for y in range(419, 435):
+                mem.verified_safe.add((x, y))
+        st = {
+            "roundId": "r-evade",
+            "turnNo": 100,
+            "mapSize": [900, 900],
+            "cells": cells,
+            "mice": [{"id": "m-frag", "position": [430, 420], "facing": "down", "speed": 5, "hp": 50, "pocket": {"coins": 0, "cheese": 0}}],
+            "enemy": [{"id": "e-1", "position": [430, 424], "facing": "up", "hp": 100, "dashCooldown": 0, "seenBy": ["m-frag"]}],
+        }
+        cmd, _ = plan_moves_with_paths(st, mem)
+        dest = cmd["mice"][0]["path"][-1]
+        # Не должна идти в упор к врагу [430, 424] — должна уйти в обход по дуге
+        self.assertNotEqual(dest[0], 430)
+        self.assertGreater(abs(dest[0] - 430) + abs(dest[1] - 424), 3)
+
+    def test_phase1_pathfinder_with_full_hp_still_grabs_reserve_cheese(self) -> None:
+        mem = MapMemory()
+        # Фаза 1: путь до (450, 450) ещё не найден, мышь PATHFINDER со 100 HP и 0 сыра видит сыр рядом
+        cells = [[x, 100] for x in range(100, 115)] + [[103, y] for y in range(100, 106)]
+        st = {
+            "roundId": "r-p1-cheese",
+            "turnNo": 20,
+            "mapSize": [900, 900],
+            "cells": cells,
+            "cheese": [[103, 104, 1]],
+            "mice": [{"id": "m-pf", "position": [103, 100], "facing": "right", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 0}}],
+        }
+        cmd, _ = plan_moves_with_paths(st, mem)
+        self.assertFalse(mem.exit_route_ready)
+        self.assertEqual(cmd["mice"][0]["path"][-1], [103, 104])
 
 
 if __name__ == "__main__":

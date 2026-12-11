@@ -185,8 +185,11 @@ def run_bot(args: argparse.Namespace) -> None:
                 safe_name = _safe_filename(round_name or round_id)
                 if safe_name:
                     out_path = out_path.parent / f"{safe_name}.jsonl"
+                restored = 0
+                if out_path.exists():
+                    restored = memory.hydrate_from_jsonl(out_path, round_id)
                 print(
-                    f"[DatsEscape Bot] Round={round_id} name={round_name or '-'} output={out_path}",
+                    f"[DatsEscape Bot] Round={round_id} name={round_name or '-'} output={out_path} restored={restored}",
                     flush=True,
                 )
 
@@ -200,7 +203,7 @@ def run_bot(args: argparse.Namespace) -> None:
             cmd_payload, bot_paths = plan_moves_with_paths(arena, memory)
             calc_ms = (time.monotonic() - t0) * 1000.0
 
-            if cmd_payload.get("mice"):
+            if cmd_payload.get("mice") or cmd_payload.get("recall"):
                 limiter.acquire()
                 move_resp, _ = client.request_json("POST", args.move_path, cmd_payload)
                 errs = move_resp.get("errors") or []

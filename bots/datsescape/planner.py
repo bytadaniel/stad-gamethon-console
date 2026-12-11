@@ -22,7 +22,9 @@ from __future__ import annotations
 
 from collections import deque
 import heapq
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 Vec2 = tuple[int, int]
@@ -76,16 +78,29 @@ def _mouse_caps(mouse: dict[str, Any]) -> tuple[int, int]:
     return 5 + bonus, 2 + bonus
 
 
-def _bag_value(raw: dict[str, Any], eq_map: dict[str, Any], need_cheese: bool) -> float:
-    """Оценивает реальную полезность содержимого мешка для конкретной мыши."""
+def _equipment_role_score(eq_type: str, role: str) -> float:
+    """Возвращает ценность типа экипировки с учётом тактической роли мыши."""
+    r = role.upper()
+    if "GUARD" in r:
+        weights = {"armors": 38.0, "boots": 32.0, "caps": 22.0, "belts": 14.0}
+    elif "CARR" in r or "LOOT" in r:
+        weights = {"belts": 42.0, "caps": 30.0, "boots": 28.0, "armors": 18.0}
+    else:
+        # PATHFINDER / SCOUT: приоритет на скорость и страховку от скрытых ловушек в тумане
+        weights = {"boots": 36.0, "caps": 32.0, "armors": 16.0, "belts": 14.0}
+    return weights.get(eq_type, 16.0)
+
+
+def _bag_value(raw: dict[str, Any], eq_map: dict[str, Any], need_cheese: bool, role: str = "") -> float:
+    """Оценивает реальную полезность содержимого мешка для конкретной мыши и её роли."""
     coins = int(raw.get("coins", 0) or 0)
     cheese = int(raw.get("cheese", 0) or 0)
     score = coins * 30.0
     if need_cheese and cheese > 0:
-        score += min(cheese, 2) * 8.0
-    for key, val in (("boots", 20.0), ("cap", 18.0), ("armor", 12.0), ("belt", 11.0)):
-        if int(raw.get(key, 0) or 0) > 0 and int(eq_map.get(key, 0) or 0) <= 0:
-            score += val
+        score += min(cheese, 2) * 10.0
+    for singular, plural in (("boots", "boots"), ("cap", "caps"), ("armor", "armors"), ("belt", "belts")):
+        if int(raw.get(singular, 0) or 0) > 0 and int(eq_map.get(singular, 0) or 0) <= 0:
+            score += _equipment_role_score(plural, role) * 0.75
     return score
 
 
@@ -111,6 +126,8 @@ class MapMemory:
         self.exit_cells: set[Vec2] = set()
         self.last_pos: dict[str, Vec2] = {}
         self.stuck_turns: dict[str, int] = {}
+        self.best_dist_seen: dict[str, int] = {}
+        self.no_progress_turns: dict[str, int] = {}
         self.recent_trail: dict[str, deque[Vec2]] = {}
         self.last_goal: dict[str, Vec2] = {}
         self.locked_goal: dict[str, tuple[Vec2, int]] = {}
@@ -120,8 +137,40 @@ class MapMemory:
         self.ball_lanes: set[Vec2] = set()
         self.mouse_orbit_sign: dict[str, int] = {}
         self.prev_allies: dict[str, dict[str, Any]] = {}
+        self.recalled_ids: set[str] = set()
+        self.exit_route_ready: bool = False
         self.generation: int = 1
+        self.gen_peak_mice: int = 0
         self.mouse_roles: dict[str, str] = {}
+
+    def hydrate_from_jsonl(self, log_path: Path, target_round_id: str) -> int:
+        """Восстанавливает карту, ямы, телепорты и магистраль из лога раунда при рестарте бота."""
+        restored = 0
+        try:
+            with log_path.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    raw = line.strip()
+                    if not raw:
+                        continue
+                    try:
+                        frame = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if str(frame.get("roundId", "")) != target_round_id:
+                        continue
+                    self.update(frame)
+                    bp = frame.get("bot_paths")
+                    if isinstance(bp, dict):
+                        for mid, pts in bp.items():
+                            if isinstance(pts, list) and len(pts) >= 2:
+                                parsed = [_pt(p) for p in pts[1:]]
+                                clean = [p for p in parsed if p is not None]
+                                if clean:
+                                    self.last_sent_paths[str(mid)] = clean
+                    restored += 1
+        except OSError:
+            return 0
+        return restored
 
     def _record_ball_lane(self, pos: Vec2, direction: Vec2 | None) -> None:
         """Запоминает коридор (рельсу) движения шара до ближайших стен."""
@@ -164,6 +213,8 @@ class MapMemory:
             self.exit_cells.clear()
             self.last_pos.clear()
             self.stuck_turns.clear()
+            self.best_dist_seen.clear()
+            self.no_progress_turns.clear()
             self.recent_trail.clear()
             self.last_goal.clear()
             self.locked_goal.clear()
@@ -173,7 +224,10 @@ class MapMemory:
             self.ball_lanes.clear()
             self.mouse_orbit_sign.clear()
             self.prev_allies.clear()
+            self.recalled_ids.clear()
+            self.exit_route_ready = False
             self.generation = 1
+            self.gen_peak_mice = 0
             self.mouse_roles.clear()
 
         # Фиксируем стены, границы спавнов и ловушки из moves[] предыдущего хода
@@ -197,7 +251,7 @@ class MapMemory:
                     self.highway_cells.discard(blocked)
             elif reason in ("trap", "teleport"):
                 idx = min(max(0, steps - 1), len(prev_path) - 1) if prev_path else -1
-                trap_pt = prev_path[idx] if idx >= 0 else _pt(mv.get("position"))
+                trap_pt = _pt(mv.get("position")) or (prev_path[idx] if idx >= 0 else None)
                 if trap_pt is not None:
                     self.known_traps[trap_pt] = turn_no
                     if reason == "teleport":
@@ -211,7 +265,8 @@ class MapMemory:
                     self.highway_cells.discard(trap_pt)
                     if idx > 0:
                         for safe_pt in prev_path[:idx]:
-                            self.verified_safe.add(safe_pt)
+                            if safe_pt != trap_pt and safe_pt not in self.known_traps:
+                                self.verified_safe.add(safe_pt)
             else:
                 for safe_pt in prev_path[:steps]:
                     if safe_pt not in self.known_traps and safe_pt not in self.walls:
@@ -247,8 +302,12 @@ class MapMemory:
             self.equipment.pop(c, None)
 
         # Если союзная мышь погибла вне зоны эвакуации — запоминаем выпавший с неё мешок с лутом
+        # (при recall: true лут уничтожается и мешок не выпадает, поэтому отозванных пропускаем)
         for prev_id, prev_info in self.prev_allies.items():
             if prev_id in cur_ally_ids:
+                continue
+            if prev_id in self.recalled_ids:
+                self.recalled_ids.discard(prev_id)
                 continue
             drop_pos = prev_info.get("pos")
             if drop_pos is None or drop_pos in self.exit_cells or drop_pos in visible_cells:
@@ -262,7 +321,10 @@ class MapMemory:
         if cur_positions and turn_no > 5:
             if not self.prev_allies:
                 self.generation += 1
+                self.gen_peak_mice = len(cur_positions)
                 self.spawn_origin = next(iter(cur_positions.values()))
+                self.best_dist_seen.clear()
+                self.no_progress_turns.clear()
             else:
                 common_ids = set(cur_positions) & set(self.prev_allies)
                 if common_ids:
@@ -273,7 +335,11 @@ class MapMemory:
                     )
                     if min_jump > 30:
                         self.generation += 1
+                        self.gen_peak_mice = len(cur_positions)
                         self.spawn_origin = next(iter(cur_positions.values()))
+                        self.best_dist_seen.clear()
+                        self.no_progress_turns.clear()
+        self.gen_peak_mice = max(self.gen_peak_mice, len(cur_positions))
 
         next_allies: dict[str, dict[str, Any]] = {}
         for m in state.get("mice") or ():
@@ -391,16 +457,16 @@ class MapMemory:
             if self.spawn_origin is None and mp is not None:
                 self.spawn_origin = mp
 
-        # Обновляем якорь ближайшего прорыва и магистраль от спавна/тыла к центру
+        # Обновляем якорь ближайшего прорыва и магистраль от спавна/тыла по связной компоненте к центру
+        anchor_start = self.spawn_origin
+        if anchor_start is None and cur_mouse_pos_by_id:
+            anchor_start = max(cur_mouse_pos_by_id.values(), key=lambda c: manhattan(c, self.exit_pos))
         safe_candidates = [c for c in (self.verified_safe or self.cells) if c not in self.walls and c not in self.known_traps]
         if safe_candidates:
             best_c = min(safe_candidates, key=lambda c: manhattan(c, self.exit_pos))
             if self.best_progress_cell is None or manhattan(best_c, self.exit_pos) <= manhattan(self.best_progress_cell, self.exit_pos):
                 if best_c != self.best_progress_cell or turn_no % 5 == 0:
                     self.best_progress_cell = best_c
-                    anchor_start = self.spawn_origin
-                    if anchor_start is None and cur_mouse_pos_by_id:
-                        anchor_start = max(cur_mouse_pos_by_id.values(), key=lambda c: manhattan(c, self.exit_pos))
                     if anchor_start is not None and anchor_start != best_c:
                         unverified_pens = {c: 0.5 for c in self.cells if c not in self.verified_safe}
                         spine = bfs_known_path(
@@ -410,7 +476,7 @@ class MapMemory:
                             set(self.known_traps),
                             self.cells,
                             penalties=unverified_pens,
-                            max_expansions=4500,
+                            max_expansions=6000,
                         )
                         if spine:
                             self.highway_cells.add(anchor_start)
@@ -419,6 +485,32 @@ class MapMemory:
             if self.best_progress_cell is not None and manhattan(p, self.exit_pos) <= manhattan(self.best_progress_cell, self.exit_pos) + 3:
                 if p not in self.known_traps and p not in self.walls:
                     self.highway_cells.add(p)
+
+        # Проверяем, проложен ли уже полный известный путь до зоны эвакуации 5x5
+        known_exits = self.exit_cells & self.cells
+        if known_exits and (not self.exit_route_ready or turn_no % 6 == 0):
+            probe_start = (
+                min(cur_mouse_pos_by_id.values(), key=lambda c: manhattan(c, self.exit_pos))
+                if cur_mouse_pos_by_id
+                else self.best_progress_cell
+            )
+            if probe_start is not None:
+                target_ex = min(known_exits, key=lambda c: manhattan(probe_start, c))
+                if probe_start == target_ex:
+                    self.exit_route_ready = True
+                    self.highway_cells.add(target_ex)
+                else:
+                    route = bfs_known_path(
+                        probe_start,
+                        target_ex,
+                        self.walls,
+                        set(self.known_pits) | set(self.known_teleports),
+                        self.cells,
+                        max_expansions=6500,
+                    )
+                    if route and route[-1] in self.exit_cells:
+                        self.exit_route_ready = True
+                        self.highway_cells.update(route)
 
 
 def _ball_danger_zones(state: dict[str, Any], memory: MapMemory) -> tuple[set[Vec2], set[Vec2]]:
@@ -624,7 +716,7 @@ def bfs_ring_breaker_frontier(
     claimed_targets: set[Vec2],
     orbit_sign: int = 1,
     blocked_targets: set[Vec2] | None = None,
-    max_expansions: int = 8000,
+    max_expansions: int = 16000,
 ) -> list[Vec2]:
     """Фаза B (прорыв кольцевой стены): бежит только по открытым клеткам к границе тумана,
     используя orbit_sign (+1/-1) чтобы разные мыши обходили стену в разные стороны."""
@@ -647,12 +739,27 @@ def bfs_ring_breaker_frontier(
                 continue
             if nxt not in known_cells:
                 if nxt not in claimed_targets and nxt not in blocked:
+                    # Не выбираем тупиковые карманы шириной 1 клетка, если вокруг уже все заблокировано стеной
+                    open_nbs = sum(
+                        1
+                        for sx, sy in ORTHO_STEPS
+                        if (nxt[0] + sx, nxt[1] + sy) not in walls
+                    )
+                    if open_nbs == 0:
+                        parent[nxt] = cur
+                        continue
                     d_exit = manhattan(nxt, exit_pos)
                     ang = math.atan2(nxt[1] - exit_pos[1], nxt[0] - exit_pos[0])
                     # Угловой сдвиг по/против часовой стрелки для параллельной разведки ворот кольца
                     ang_delta = (ang - base_ang + math.pi) % (2 * math.pi) - math.pi
                     orbit_bonus = orbit_sign * ang_delta * 18.0
-                    score = dist * 0.55 + d_exit * 1.4 - orbit_bonus
+                    # Бонус за свежий объёмный туман (больше неизвестных соседей вокруг)
+                    fog_nbs = sum(
+                        1
+                        for sx, sy in ORTHO_STEPS
+                        if (nxt[0] + sx, nxt[1] + sy) not in known_cells and (nxt[0] + sx, nxt[1] + sy) not in walls
+                    )
+                    score = dist * 0.50 + d_exit * 1.40 - orbit_bonus - fog_nbs * 4.0
                     candidates.append((score, nxt))
                 parent[nxt] = cur
                 continue
@@ -673,6 +780,22 @@ def bfs_ring_breaker_frontier(
     return path
 
 
+def _select_nav_target(pos: Vec2, memory: MapMemory) -> Vec2:
+    """Выбирает цель движения к центру: если старое поколение уже пробурило глубокий прорыв (best_progress_cell),
+    новому отряду выгоднее дойти по кольцу/магистрали до этого бурения и продолжить его, чем начинать с нуля."""
+    if memory.exit_route_ready or memory.best_progress_cell is None:
+        return memory.exit_pos
+    drill = memory.best_progress_cell
+    cur_d = manhattan(pos, memory.exit_pos)
+    drill_d = manhattan(drill, memory.exit_pos)
+    if drill_d >= cur_d - 25 or manhattan(pos, drill) <= 12:
+        return memory.exit_pos
+    connect_cost = manhattan(pos, drill) * 0.60 + drill_d
+    if drill_d <= 210 or connect_cost <= cur_d * 1.15:
+        return drill
+    return memory.exit_pos
+
+
 def _choose_inward_path(
     pos: Vec2,
     mid: str,
@@ -684,7 +807,9 @@ def _choose_inward_path(
     turn_no: int = 0,
     force_frontier: bool = False,
 ) -> list[Vec2]:
-    """Двухфазный навигатор: A* по магистрали к центру -> стабилизированный Ring-Breaker Frontier."""
+    """Двухфазный навигатор: A* по кольцу/магистрали к старому бурению или центру -> стабилизированный Ring-Breaker Frontier."""
+    nav_target = _select_nav_target(pos, memory)
+
     # Проверяем сохранённую цель фронтира, чтобы мыши не срывались в пинг-понг каждый ход
     locked = memory.locked_goal.get(mid)
     if (
@@ -715,7 +840,7 @@ def _choose_inward_path(
     if not force_frontier:
         path, reached, best_h = astar_optimistic_path(
             pos,
-            memory.exit_pos,
+            nav_target,
             memory.walls,
             hard_avoid | blocked_targets,
             memory.cells,
@@ -723,30 +848,31 @@ def _choose_inward_path(
             safe_cells=memory.verified_safe,
             highway_cells=memory.highway_cells,
         )
-        start_h = manhattan(pos, memory.exit_pos)
-        # Если дошли до выхода или заметно приблизились — используем A* по магистрали
-        if reached or (path and best_h <= start_h - 4):
+        start_h = manhattan(pos, nav_target)
+        # Используем A*, только если дошли до цели или реально вышли в новый туман (не возвращаемся в уже открытый тупиковый карман)
+        reaches_new_fog = bool(path) and (path[-1] in memory.exit_cells or path[-1] not in memory.cells or nav_target != memory.exit_pos)
+        if reached or (path and best_h <= start_h - 4 and reaches_new_fog):
             return path
 
-    # Фаза B: мышь упёрлась в длинную стену кольца или зациклилась — ищем ворота и фиксируем цель на 5 ходов
+    # Фаза B: мышь упёрлась в длинную стену кольца или зациклилась — ищем ворота и фиксируем цель на 12 ходов
     frontier = bfs_ring_breaker_frontier(
         pos,
         memory.walls,
         hard_avoid,
         memory.cells,
-        memory.exit_pos,
+        nav_target,
         claimed_targets,
         orbit_sign=memory.mouse_orbit_sign.get(mid, 1),
         blocked_targets=blocked_targets,
     )
     if frontier:
-        memory.locked_goal[mid] = (frontier[-1], turn_no + 5)
+        memory.locked_goal[mid] = (frontier[-1], turn_no + 12)
         return frontier
 
     # Последний резерв: любой шаг к цели даже без прогресса по манхэттену
     path, _, _ = astar_optimistic_path(
         pos,
-        memory.exit_pos,
+        nav_target,
         memory.walls,
         hard_avoid,
         memory.cells,
@@ -762,12 +888,20 @@ def _compute_role_profiles(
     memory: MapMemory,
     turn_no: int,
 ) -> dict[str, tuple[str, dict[str, float]]]:
-    """Интерполирует и динамически распределяет роли отряда (с инвариантом лидера-первопроходца)."""
+    """Двухфазно распределяет роли: пока путь к центру не проложен — все ищут выход; затем командный сбор и конвой."""
     profiles: dict[str, tuple[str, dict[str, float]]] = {}
     if not ordered_mice:
         return profiles
 
-    # Вычисляем непрерывные веса каждой мыши
+    # Фаза 1: путь до зоны эвакуации ещё не проложен — У ВСЕХ ТОЛЬКО ОДНА РОЛЬ: поиск пути к центру!
+    if not memory.exit_route_ready:
+        for m in ordered_mice:
+            mid = str(m.get("id", ""))
+            w = {"explore": 1.35, "loot": 0.0, "evac": 0.0, "guard": 0.0}
+            profiles[mid] = ("PATHFINDER", w)
+        return profiles
+
+    # Фаза 2: путь до центра проложен — распределяем роли для командного сбора и конвоя лута!
     scored: list[tuple[str, int, dict[str, float], int]] = []
     for idx, m in enumerate(ordered_mice):
         mid = str(m.get("id", ""))
@@ -886,23 +1020,172 @@ def _trim_path_for_loot(
     return step_path
 
 
+def _raw_dash_damage(enemy: dict[str, Any], stop_cell: Vec2) -> int:
+    """Базовый урон по цели с stop_cell без учёта armor (20 спереди, 30 сбоку, 50 в спину)."""
+    ep = _pt(enemy.get("position")) or stop_cell
+    e_facing = DIRS.get(str(enemy.get("facing", "")).lower())
+    if e_facing is None:
+        return 20
+    ax, ay = ep[0] - stop_cell[0], ep[1] - stop_cell[1]
+    dot = ax * e_facing[0] + ay * e_facing[1]
+    if dot > 0:
+        return 50
+    if dot < 0:
+        return 20
+    return 30
+
+
 def _expected_dash_damage(attacker_pos: Vec2, enemy: dict[str, Any], stop_cell: Vec2) -> int:
     """Минимальный урон по цели при ударе с stop_cell с учётом facing врага и armor."""
     eq = enemy.get("equipment") or {}
     if isinstance(eq, dict) and int(eq.get("armor", 0) or 0) > 0:
         return 0
-    ep = _pt(enemy.get("position")) or stop_cell
-    e_facing = DIRS.get(str(enemy.get("facing", "")).lower())
-    if e_facing is None:
-        return 20
-    # Вектор атаки от stop_cell к врагу
-    ax, ay = ep[0] - stop_cell[0], ep[1] - stop_cell[1]
-    dot = ax * e_facing[0] + ay * e_facing[1]
-    if dot > 0:
-        return 50  # В спину врага!
-    if dot < 0:
-        return 20  # В лицо врага
-    return 30  # Сбоку
+    return _raw_dash_damage(enemy, stop_cell)
+
+
+def _plan_gang_dashes(
+    ordered_mice: list[dict[str, Any]],
+    enemies: list[dict[str, Any]],
+    memory: MapMemory,
+    hard_avoid: set[Vec2],
+    enemy_positions: set[Vec2],
+    role_profiles: dict[str, tuple[str, dict[str, float]]],
+) -> dict[str, tuple[str, list[Vec2], Vec2, bool]]:
+    """Планирует синхронный фокус-рывок толпой по одинокому (или численно подавленному) врагу."""
+    assignments: dict[str, tuple[str, list[Vec2], Vec2, bool]] = {}
+    if len(ordered_mice) < 2 or not enemies:
+        return assignments
+
+    used_mice: set[str] = set()
+    used_stops: set[Vec2] = set()
+
+    # Сортируем врагов: приоритет — изолированным, раненым, без брони и с монетами
+    sorted_enemies = sorted(
+        enemies,
+        key=lambda e: (
+            int((e.get("equipment") or {}).get("armor", 0) or 0) > 0,
+            int(e.get("hp", 100)),
+            -int((e.get("pocket") or {}).get("coins", 0)),
+        ),
+    )
+
+    for en in sorted_enemies:
+        if int(en.get("immunityTurns") or 0) > 0:
+            continue
+        ep = _pt(en.get("position"))
+        eid = str(en.get("id", ""))
+        if ep is None or not eid:
+            continue
+
+        nearby_allies_of_enemy = sum(
+            1
+            for other in enemies
+            if str(other.get("id", "")) != eid
+            and _pt(other.get("position")) is not None
+            and manhattan(ep, _pt(other.get("position")) or ep) <= 12
+        )
+
+        seen_by = {str(sid) for sid in (en.get("seenBy") or ())}
+        en_hp = int(en.get("hp", 100))
+        eq_en = en.get("equipment") or {}
+        has_armor = isinstance(eq_en, dict) and int(eq_en.get("armor", 0) or 0) > 0
+
+        candidates: list[tuple[int, int, str, list[Vec2], Vec2, bool]] = []
+        local_stops: set[Vec2] = set()
+
+        for m in ordered_mice:
+            mid = str(m.get("id", ""))
+            if not mid or mid in used_mice:
+                continue
+            if seen_by and mid not in seen_by:
+                continue
+            pos = _pt(m.get("position"))
+            if pos is None:
+                continue
+            hp = int(m.get("hp", 100))
+            coins, cheese = _pocket_counts(m)
+            coin_cap, _ = _mouse_caps(m)
+            if hp <= 75 and cheese > 0:
+                continue
+            if hp < 50:
+                continue
+            if coins >= coin_cap and manhattan(pos, memory.exit_pos) <= 45:
+                continue
+            dash_cd = int(m.get("dashCooldown") or m.get("attackCooldown") or 0)
+            if dash_cd > 0:
+                continue
+            facing_vec = DIRS.get(str(m.get("facing", "")).lower())
+            if facing_vec is None:
+                continue
+
+            stop_cell = (ep[0] - facing_vec[0], ep[1] - facing_vec[1])
+            if (
+                stop_cell in memory.walls
+                or stop_cell in hard_avoid
+                or stop_cell in used_stops
+                or stop_cell in local_stops
+                or stop_cell in enemy_positions
+            ):
+                continue
+
+            speed = max(1, int(m.get("speed", 5)))
+            base_range = 8 + (speed - 5)
+            max_range = base_range + (3 if (cheese >= 1 and hp >= 85) else 0)
+            if manhattan(pos, stop_cell) > max_range:
+                continue
+
+            if pos == stop_cell:
+                full = [ep]
+            else:
+                to_stop = bfs_known_path(
+                    pos,
+                    stop_cell,
+                    memory.walls,
+                    hard_avoid | enemy_positions,
+                    memory.cells,
+                    max_expansions=400,
+                )
+                full = [*to_stop, ep] if (to_stop and to_stop[-1] == stop_cell) else []
+
+            if not full or len(full) - 1 > max_range:
+                continue
+            use_boost = (len(full) - 1) > base_range
+            dmg = _raw_dash_damage(en, stop_cell)
+            role = role_profiles.get(mid, ("CARRIER", {}))[0]
+            priority_bonus = 1 if ("GUARD" in role or coins == 0) else 0
+            # Сортируем по урону, затем по приоритету (свободные бойцы первыми), затем по краткости пути
+            candidates.append((dmg, priority_bonus, mid, full, stop_cell, use_boost))
+            local_stops.add(stop_cell)
+
+        # Требуем численное превосходство над одиночкой (или >=2x над мелкой группой)
+        if len(candidates) < max(2, 2 * (nearby_allies_of_enemy + 1)):
+            continue
+
+        candidates.sort(key=lambda x: (x[0], x[1], -len(x[3])), reverse=True)
+
+        # Набираем минимально достаточную пачку для килла (при armor 1-й слабый удар снимает броню)
+        selected: list[tuple[int, int, str, list[Vec2], Vec2, bool]] = []
+        raw_sum = 0
+        min_dmg = 999
+        for cand in candidates:
+            selected.append(cand)
+            raw_sum += cand[0]
+            min_dmg = min(min_dmg, cand[0])
+            effective_dmg = (raw_sum - min_dmg) if has_armor else raw_sum
+            if effective_dmg >= en_hp and len(selected) >= 2:
+                break
+
+        effective_dmg = (raw_sum - min_dmg) if has_armor else raw_sum
+        strong_gang = nearby_allies_of_enemy == 0 and len(selected) >= 3 and not has_armor
+        if effective_dmg < en_hp and not strong_gang:
+            continue
+
+        for _, _, mid, full, stop_cell, use_boost in selected:
+            assignments[mid] = (eid, full, stop_cell, use_boost)
+            used_mice.add(mid)
+            used_stops.add(stop_cell)
+
+    return assignments
 
 
 def plan_moves_with_paths(
@@ -918,21 +1201,27 @@ def plan_moves_with_paths(
     turn_no = int(state.get("turnNo") or 0)
 
     hard_balls, soft_balls = _ball_danger_zones(state, memory)
-    active_pits = {
-        p for p, trig in memory.known_pits.items() if turn_no >= trig + 5
-    }
+    # ВСЕ обнаруженные ямы (known_pits) постоянно запрещены на весь раунд — не ходим по ним даже после КД!
+    active_pits = set(memory.known_pits.keys())
     active_teleports = {
         p for p, trig in memory.known_teleports.items() if turn_no >= trig + 5
     }
     inactive_traps = {
-        p for p, trig in memory.known_traps.items() if turn_no < trig + 5
+        p for p, trig in memory.known_teleports.items() if turn_no < trig + 5
     }
     hard_avoid = active_pits | active_teleports | hard_balls
+    any_healthy_explorer = any(
+        int(m.get("hp", 100)) > 60
+        or int(((m.get("equipment") or {}) if isinstance(m.get("equipment"), dict) else {}).get("cap", 0) or 0) > 0
+        for m in mice
+    )
 
-    # Враги по каждой видящей мыши + зоны угрозы боеспособных врагов
+    # Враги по каждой видящей мыши + расширенные зоны угрозы боеспособных врагов (дальность рывка 8+)
     enemies_by_mouse: dict[str, list[dict[str, Any]]] = {}
     enemy_threat_cells: set[Vec2] = set()
+    enemy_close_danger: set[Vec2] = set()
     enemy_positions: set[Vec2] = set()
+    ready_enemy_positions: list[Vec2] = []
     for en in enemies:
         ep = _pt(en.get("position"))
         if ep is None:
@@ -941,10 +1230,20 @@ def plan_moves_with_paths(
         for sid in en.get("seenBy") or ():
             enemies_by_mouse.setdefault(str(sid), []).append(en)
         if int(en.get("dashCooldown") or 0) <= 1:
+            ready_enemy_positions.append(ep)
+            for dx in range(-3, 4):
+                for dy in range(-3, 4):
+                    if abs(dx) + abs(dy) <= 3:
+                        pt = (ep[0] + dx, ep[1] + dy)
+                        if pt not in memory.walls:
+                            enemy_close_danger.add(pt)
             ef = DIRS.get(str(en.get("facing", "")).lower())
             if ef is not None:
-                for step in range(1, 6):
-                    enemy_threat_cells.add((ep[0] + ef[0] * step, ep[1] + ef[1] * step))
+                for step in range(1, 9):
+                    c = (ep[0] + ef[0] * step, ep[1] + ef[1] * step)
+                    if c in memory.walls:
+                        break
+                    enemy_threat_cells.add(c)
 
     claimed_targets: set[Vec2] = set()
     reserved_ends: set[Vec2] = set()
@@ -972,8 +1271,21 @@ def plan_moves_with_paths(
 
     commands: list[dict[str, Any]] = []
     bot_paths: dict[str, list[list[int]]] = {}
+    recall_squad = False
     memory.mouse_roles = {}
     role_profiles = _compute_role_profiles(ordered, memory, turn_no)
+    gang_dashes = (
+        _plan_gang_dashes(
+            ordered,
+            enemies,
+            memory,
+            hard_avoid,
+            enemy_positions,
+            role_profiles,
+        )
+        if memory.exit_route_ready
+        else {}
+    )
 
     for idx_m, m in enumerate(ordered):
         mid = str(m.get("id", ""))
@@ -983,16 +1295,39 @@ def plan_moves_with_paths(
         role, r_weights = role_profiles.get(mid, ("SCOUT", {"explore": 0.8, "loot": 0.5, "evac": 0.2, "guard": 0.2}))
         memory.mouse_roles[mid] = role
 
-        # Детектор застревания и пинг-понга (осцилляция между 2-4 клетками)
-        trail = memory.recent_trail.setdefault(mid, deque(maxlen=12))
+        # Детектор застревания: короткий пинг-понг И широкие маятниковые циклы в карманах без прогресса к выходу
+        trail = memory.recent_trail.setdefault(mid, deque(maxlen=24))
         trail.append(pos)
-        is_oscillating = len(trail) >= 8 and len(set(trail)) <= 4
+        cur_exit_d = manhattan(pos, memory.exit_pos)
+        prev_best_d = memory.best_dist_seen.get(mid)
+        if prev_best_d is None or cur_exit_d < prev_best_d:
+            memory.best_dist_seen[mid] = cur_exit_d
+            memory.no_progress_turns[mid] = 0
+        else:
+            memory.no_progress_turns[mid] = memory.no_progress_turns.get(mid, 0) + 1
+
+        tail_list = list(trail)
+        short_pingpong = len(tail_list) >= 8 and len(set(tail_list[-12:])) <= 4
+        revisited_loop = (
+            len(tail_list) >= 10
+            and memory.no_progress_turns.get(mid, 0) >= 5
+            and any(manhattan(pos, old_p) <= 1 for old_p in tail_list[-16:-3])
+        )
+        small_bbox = False
+        if len(tail_list) >= 16 and memory.no_progress_turns.get(mid, 0) >= 8:
+            xs = [p[0] for p in tail_list[-16:]]
+            ys = [p[1] for p in tail_list[-16:]]
+            small_bbox = (max(xs) - min(xs)) + (max(ys) - min(ys)) <= 32
+        is_oscillating = short_pingpong or revisited_loop or small_bbox
+
         if memory.last_pos.get(mid) == pos or is_oscillating:
             memory.stuck_turns[mid] = memory.stuck_turns.get(mid, 0) + 1
             if memory.stuck_turns[mid] >= 2 or is_oscillating:
                 prev_goal = memory.last_goal.get(mid)
                 if prev_goal is not None:
-                    memory.failed_targets.setdefault(mid, {})[prev_goal] = turn_no + 12
+                    memory.failed_targets.setdefault(mid, {})[prev_goal] = turn_no + 15
+                if revisited_loop or small_bbox:
+                    memory.no_progress_turns[mid] = 0
         else:
             memory.stuck_turns[mid] = 0
         memory.last_pos[mid] = pos
@@ -1015,33 +1350,80 @@ def plan_moves_with_paths(
             continue
 
         dist_to_exit = manhattan(pos, memory.exit_pos)
+        has_cap = int(eq_map.get("cap", 0) or 0) > 0
+        is_fragile = hp <= 60 and not has_cap
         has_gear = any(int(eq_map.get(k, 0) or 0) > 0 for k in ("boots", "cap", "armor", "belt"))
-        # Отзыв единственной пустой смертельно раненой мыши далеко от выхода ради быстрого респавна отряда
-        if len(mice) == 1 and hp <= 30 and cheese == 0 and coins == 0 and not has_gear and dist_to_exit > 120:
-            commands.append({"id": mid, "recall": True})
-            reserved_ends.add(pos)
-            stationary_cells.add(pos)
-            continue
+        # В Фазе 1: если отряд выбит до 1 последней мыши далеко от выхода — сразу recall (спавним полный отряд 10 мышей!)
+        # Также отзываем пустую смертельно раненую последнюю мышь далеко от выхода.
+        should_recall_last = (
+            len(mice) == 1
+            and not memory.exit_route_ready
+            and dist_to_exit > 35
+            and (
+                memory.gen_peak_mice >= 2
+                or (hp <= 50 and not has_cap and cheese == 0 and coins == 0 and not has_gear and dist_to_exit > 80)
+            )
+        )
+        if should_recall_last:
+            # Передаём recall=True в корне запроса (фаза 6), при этом сохраняем fallback path в mice[],
+            # чтобы сервер не отклонил запрос с 'empty command: no mouse paths provided'
+            memory.recalled_ids.add(mid)
+            recall_squad = True
 
         # Формируем матрицу мягких штрафов для A*
         penalties: dict[Vec2, float] = {}
+        ball_lane_pen = 48.0 if (hp <= 75 and cheese == 0) else 18.0
         for c in memory.ball_lanes:
-            penalties[c] = penalties.get(c, 0.0) + 10.0
+            penalties[c] = penalties.get(c, 0.0) + ball_lane_pen
         for c in soft_balls:
-            penalties[c] = penalties.get(c, 0.0) + 14.0
+            penalties[c] = penalties.get(c, 0.0) + (48.0 if hp <= 75 else 18.0)
         for c in inactive_traps:
-            penalties[c] = penalties.get(c, 0.0) + 4.0
+            penalties[c] = penalties.get(c, 0.0) + 6.0
         for c in recent_set:
             penalties[c] = penalties.get(c, 0.0) + 0.65
-        if coins > 0 or hp < 85:
-            for c in enemy_threat_cells:
-                penalties[c] = penalties.get(c, 0.0) + 12.0
+        if is_fragile and cheese == 0:
+            # Мышь на <= 60 HP без каски и сыра избегает непроверенных клеток: яма снесёт 50 HP и оставит под удар!
+            fragile_pen = 40.0 if any_healthy_explorer else 18.0
+            for c in memory.cells:
+                if c not in memory.verified_safe and c not in memory.highway_cells:
+                    penalties[c] = penalties.get(c, 0.0) + fragile_pen
+        # Любая мышь (даже 100 HP в Фазе 1) избегает попадания под рывок и в упор к боеспособным врагам!
+        e_pen = 40.0 if is_fragile else 18.0
+        for c in enemy_threat_cells:
+            penalties[c] = penalties.get(c, 0.0) + e_pen
+        for c in enemy_close_danger:
+            penalties[c] = penalties.get(c, 0.0) + (e_pen * 1.5)
+        if is_fragile and ready_enemy_positions:
+            for ep in ready_enemy_positions:
+                if manhattan(pos, ep) <= 12:
+                    for dx in range(-8, 9):
+                        rem = 8 - abs(dx)
+                        for dy in range(-rem, rem + 1):
+                            c = (ep[0] + dx, ep[1] + dy)
+                            if c in memory.cells and c not in memory.walls:
+                                d_e = abs(dx) + abs(dy)
+                                penalties[c] = penalties.get(c, 0.0) + max(4.0, (9 - d_e) * 4.5)
 
         # Союзники могут проходить друг сквозь друга по пути, запрещаем только клетки уже стоящих на месте мышей
         base_avoid_without_tp = active_pits | hard_balls | stationary_cells
         mouse_hard_avoid = base_avoid_without_tp | active_teleports
 
-        # 2. Выгодный атакующий рывок (голова при рывке НЕ поворачивается!)
+        # 2a. Скоординированный ганг толпой по одинокому врагу (приоритетнее индивидуального бега)
+        gang_order = gang_dashes.get(mid)
+        if gang_order is not None:
+            eid, full, stop_cell, use_boost = gang_order
+            if stop_cell not in reserved_ends and stop_cell not in stationary_cells:
+                dash_cmd: dict[str, Any] = {"id": mid, "target": eid, "path": [list(p) for p in full]}
+                if use_boost:
+                    dash_cmd["boost"] = True
+                commands.append(dash_cmd)
+                reserved_ends.add(stop_cell)
+                all_positions.pop(mid, None)
+                memory.last_sent_paths[mid] = full
+                bot_paths[mid] = [list(pos), *[list(p) for p in full]]
+                continue
+
+        # 2b. Атакующий рывок: в Фазе 1 только если враг стоит прямо по пути (<= 4 кл) и свободный килл; в Фазе 2 — полноценный бой
         vis_enemies = [
             e
             for e in enemies_by_mouse.get(mid, [])
@@ -1055,6 +1437,8 @@ def plan_moves_with_paths(
                 ep = _pt(en.get("position"))
                 eid = str(en.get("id", ""))
                 if ep is None or not eid:
+                    continue
+                if not memory.exit_route_ready and manhattan(pos, ep) > 4:
                     continue
                 stop_cell = (ep[0] - facing_vec[0], ep[1] - facing_vec[1])
                 if (
@@ -1103,17 +1487,23 @@ def plan_moves_with_paths(
             if did_dash:
                 continue
 
-        # 3. Выбор цели с интерполяцией ролей: Эвакуация / Death-Drop / Лут / Магистраль к центру
+        # 3. Выбор цели по фазам:
+        #    Фаза 1 (путь к выходу НЕ найден) -> только разведка пути + сыр/каска/сапоги на выживание
+        #    Фаза 2 (exit_route_ready)        -> командный фарм и конвой по проверенной магистрали
         is_near_exit = dist_to_exit <= 55
-        must_evacuate = (
-            coins >= coin_cap
-            or (coins >= 2 and is_near_exit)
-            or (coins >= 1 and turn_no >= 790)
-            or (coins >= 1 and hp <= 45 and dist_to_exit <= 95)
-        )
+        if not memory.exit_route_ready:
+            must_evacuate = coins >= 1 and turn_no >= 820
+        else:
+            must_evacuate = (
+                coins >= coin_cap
+                or (coins >= 2 and is_near_exit)
+                or (coins >= 1 and turn_no >= 790)
+                or (coins >= 1 and hp <= 45 and dist_to_exit <= 95)
+            )
         # Если отряд почти выбит (<=2 мышей) далеко от центра и дойти с грузом нереально -> добираем лут ближе к трассе (Death-Drop)
         death_drop_mode = (
-            len(mice) <= 2
+            memory.exit_route_ready
+            and len(mice) <= 2
             and dist_to_exit > 85
             and hp <= 50
             and cheese == 0
@@ -1121,8 +1511,10 @@ def plan_moves_with_paths(
             and coins < coin_cap
         )
 
-        # Плавный радиус отклонения за лутом (чем меньше карман заполнен и выше loot_w, тем дальше заходим за лутом)
-        if must_evacuate and coins >= coin_cap:
+        # Плавный радиус отклонения за лутом
+        if not memory.exit_route_ready:
+            max_loot_dist = 0
+        elif must_evacuate and coins >= coin_cap:
             max_loot_dist = 0
         elif death_drop_mode:
             max_loot_dist = 16
@@ -1163,15 +1555,15 @@ def plan_moves_with_paths(
             if full_path:
                 memory.last_goal[mid] = full_path[-1]
         elif must_evacuate:
-            # На эвакуации: подбираем сыр при hp <= 75, а также ценный лут прямо рядом (в пределах max_loot_dist)
+            # На эвакуации: поддерживаем резерв сыра (cheese == 0) или срочно добираем при hp <= 75, плюс попутный лут
             opportunistic_goal: Vec2 | None = None
-            if hp <= 75 and cheese == 0:
-                best_ch_d = 7
+            if cheese == 0:
+                best_ch_d = 8 if hp <= 75 else 6
                 for ch_pos in memory.cheese:
                     if ch_pos in claimed_targets or ch_pos in mouse_hard_avoid or ch_pos in mouse_failed:
                         continue
                     d = manhattan(pos, ch_pos)
-                    if d < best_ch_d:
+                    if d < best_ch_d and (hp <= 75 or manhattan(ch_pos, memory.exit_pos) <= dist_to_exit + 4):
                         best_ch_d = d
                         opportunistic_goal = ch_pos
             if opportunistic_goal is None and coins < coin_cap:
@@ -1216,21 +1608,28 @@ def plan_moves_with_paths(
                 if eq_pos in claimed_targets or eq_pos in mouse_hard_avoid or eq_pos in mouse_failed:
                     continue
                 d = manhattan(pos, eq_pos)
-                if d > max_loot_dist and not death_drop_mode:
+                if not memory.exit_route_ready:
+                    # В Фазе 1 никаких отклонений за экипом/монетами: разрешаем только мешок прямо на шаг в сторону (<= 4) с boots/cap
+                    if eq_type != "bags" or d > 4:
+                        continue
+                    has_survival_gear = any(int(raw_eq.get(k, 0) or 0) > 0 and int(eq_map.get(k, 0) or 0) <= 0 for k in ("boots", "cap"))
+                    if not has_survival_gear:
+                        continue
+                elif d > max_loot_dist and not death_drop_mode:
                     continue
                 if eq_type == "bags":
-                    val = _bag_value(raw_eq, eq_map, need_cheese)
+                    val = _bag_value(raw_eq, eq_map, need_cheese, role=role)
                     if val <= 0:
                         continue
                 else:
                     sing = EQ_SINGULAR.get(eq_type)
                     if sing and int(eq_map.get(sing, 0) or 0) > 0:
                         continue
-                    val = 24.0 if eq_type in ("boots", "caps") else 14.0
+                    val = _equipment_role_score(eq_type, role)
                 val *= 0.8 + 0.6 * r_weights["loot"]
                 candidates.append((val / (d + 1.0), eq_pos))
 
-            if coins < coin_cap:
+            if memory.exit_route_ready and coins < coin_cap:
                 for c_pos, amt in memory.coins.items():
                     if c_pos in claimed_targets or c_pos in mouse_hard_avoid or c_pos in mouse_failed:
                         continue
@@ -1240,19 +1639,27 @@ def plan_moves_with_paths(
                     coin_mult = 24.0 + 14.0 * r_weights["loot"]
                     candidates.append(((coin_mult * amt) / (d + 1.0), c_pos))
 
-            if need_cheese:
+            if need_cheese and (memory.exit_route_ready or cheese == 0 or (hp <= 75 and cheese < 2)):
+                if is_fragile and cheese == 0:
+                    cheese_search_limit = 16
+                elif not memory.exit_route_ready:
+                    cheese_search_limit = 8 if cheese == 0 else 5
+                else:
+                    cheese_search_limit = max(max_loot_dist, 9 if cheese == 0 else max_loot_dist)
                 for ch_pos, amt in memory.cheese.items():
                     if ch_pos in claimed_targets or ch_pos in mouse_hard_avoid or ch_pos in mouse_failed:
                         continue
                     d = manhattan(pos, ch_pos)
-                    if d > max_loot_dist and not (hp <= 75 and cheese == 0):
+                    if d > cheese_search_limit:
                         continue
-                    if hp <= 75 and cheese == 0:
-                        cheese_weight = 42.0
+                    if is_fragile and cheese == 0:
+                        cheese_weight = 65.0
+                    elif hp <= 75 and cheese == 0:
+                        cheese_weight = 48.0
                     elif cheese == 0:
-                        cheese_weight = 18.0
+                        cheese_weight = 32.0
                     else:
-                        cheese_weight = 5.0
+                        cheese_weight = 6.0
                     candidates.append(((cheese_weight * amt) / (d + 1.0), ch_pos))
 
             if candidates:
@@ -1309,19 +1716,17 @@ def plan_moves_with_paths(
         while step_path and step_path[-1] in blocked_stops:
             step_path.pop()
 
-        # Если путь в узком коридоре обнулился из-за встречных союзников — уступаем шаг в безопасный карман
-        if not step_path and full_path and full_path[0] in (reserved_ends | other_waiting | stationary_cells):
+        # Если путь в узком коридоре обнулился из-за встречных союзников или на тупике — пробуем шаг в свободную соседнюю клетку
+        if not step_path:
             aside_candidates = []
             for dx, dy in ORTHO_STEPS:
                 nb = (pos[0] + dx, pos[1] + dy)
                 if nb in memory.walls or nb in mouse_hard_avoid or nb in blocked_stops:
                     continue
-                if memory.cells and nb not in memory.cells:
-                    continue
-                aside_candidates.append((manhattan(nb, memory.exit_pos), nb))
+                aside_candidates.append((0 if nb in memory.verified_safe else 1, manhattan(nb, memory.exit_pos), nb))
             if aside_candidates:
-                aside_candidates.sort(key=lambda x: x[0])
-                step_path = [aside_candidates[0][1]]
+                aside_candidates.sort(key=lambda x: (x[0], x[1]))
+                step_path = [aside_candidates[0][2]]
 
         if step_path:
             reserved_ends.add(step_path[-1])
@@ -1332,23 +1737,26 @@ def plan_moves_with_paths(
         else:
             reserved_ends.add(pos)
             stationary_cells.add(pos)
-            # Если стоим — поворачиваемся (facing без path!) в сторону тумана или центра
-            best_dir: Vec2 | None = None
-            for dx, dy in ORTHO_STEPS:
-                nxt = (pos[0] + dx, pos[1] + dy)
-                if nxt not in memory.cells and nxt not in memory.walls:
-                    best_dir = (dx, dy)
-                    break
-            if best_dir is None:
-                best_dir = (memory.exit_pos[0] - pos[0], memory.exit_pos[1] - pos[1])
-            if best_dir != (0, 0):
-                commands.append({"id": mid, "facing": _dir_name(best_dir[0], best_dir[1])})
+            # Поворот без path отправляем только если в этом же запросе есть хотя бы одна команда с path
+            if any("path" in c for c in commands):
+                best_dir: Vec2 | None = None
+                for dx, dy in ORTHO_STEPS:
+                    nxt = (pos[0] + dx, pos[1] + dy)
+                    if nxt not in memory.cells and nxt not in memory.walls:
+                        best_dir = (dx, dy)
+                        break
+                if best_dir is None:
+                    best_dir = (memory.exit_pos[0] - pos[0], memory.exit_pos[1] - pos[1])
+                if best_dir != (0, 0):
+                    commands.append({"id": mid, "facing": _dir_name(best_dir[0], best_dir[1])})
 
-    payload = {
+    payload: dict[str, Any] = {
         "roundId": state.get("roundId", ""),
         "turnNo": turn_no,
         "mice": commands,
     }
+    if recall_squad:
+        payload["recall"] = True
     return payload, bot_paths
 
 

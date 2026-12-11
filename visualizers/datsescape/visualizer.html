@@ -201,7 +201,7 @@ window.addEventListener("mousemove", e => {
 });
 canvas.addEventListener("wheel", e => {
   e.preventDefault();
-  cam.zoom = Math.max(3, Math.min(64, cam.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+  cam.zoom = Math.max(0.35, Math.min(64, cam.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
 }, { passive: false });
 
 function resetCamera() {
