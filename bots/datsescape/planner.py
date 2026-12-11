@@ -726,6 +726,8 @@ def _choose_inward_path(
     """Двухфазный навигатор: A* по магистрали к центру -> стабилизированный Ring-Breaker Frontier."""
     # Проверяем сохранённую цель фронтира, чтобы мыши не срывались в пинг-понг каждый ход
     locked = memory.locked_goal.get(mid)
+    if costs and costs.forbid_fog:  # A: без тумана цель-фронтир (клетка в тумане) не преследуем
+        locked = None
     if (
         not force_frontier
         and locked is not None
@@ -1121,6 +1123,8 @@ def plan_moves_with_paths(
         if coins > 0 or hp < 85:
             for c in enemy_threat_cells:
                 penalties[c] = penalties.get(c, 0.0) + 12.0
+        if flags.hp_policy:  # A: при критическом HP штрафуем непроверенные клетки (и в BFS, и в A*)
+            hp_policy.adjust_penalties(penalties, m, memory)
 
         # Союзники могут проходить друг сквозь друга по пути, запрещаем только клетки уже стоящих на месте мышей
         base_avoid_without_tp = active_pits | hard_balls | stationary_cells
