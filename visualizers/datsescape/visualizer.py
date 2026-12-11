@@ -410,6 +410,9 @@ def make_handler(logs_dir: Path) -> type[BaseHTTPRequestHandler]:
             if parsed.path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, "text/html; charset=utf-8", HTML_PATH.read_bytes())
                 return
+            if parsed.path == "/motion.js":
+                self._send(HTTPStatus.OK, "text/javascript; charset=utf-8", HTML_PATH.with_name("motion.js").read_bytes())
+                return
             if parsed.path == "/api/files":
                 self._send_json(HTTPStatus.OK, {"files": list_jsonl_files(logs_dir)})
                 return

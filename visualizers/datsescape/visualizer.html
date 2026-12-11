@@ -114,6 +114,7 @@
       <div id="eventsList" class="stat-box" style="padding:4px 6px; max-height:160px; overflow-y:auto;"></div>
     </div>
   </div>
+<script src="motion.js"></script>
 <script>
 const PALETTE = ["#4ade80","#38bdf8","#fb923c","#facc15","#a78bfa","#2dd4bf","#f472b6","#a3e635","#818cf8","#34d399"];
 const DIRS = { up:[0,-1], down:[0,1], left:[-1,0], right:[1,0] };
@@ -128,6 +129,9 @@ let followMouseId = null;
 let layers = { trails: true, paths: true, balls: true, safe: true };
 let mouseColorMap = new Map();
 let lastRenderedMice = [];
+const liveMotion = new DatsEscapeMotion.LiveMotion();
+let frameRequestSeq = 0;
+let frameRequestsPending = 0;
 
 const canvas = document.getElementById("view2d");
 const ctx = canvas.getContext("2d");
@@ -214,6 +218,8 @@ function resetCamera() {
 }
 
 function setMode(m) {
+  liveMotion.reset();
+  animDurMs = 0;
   mode = m; playing = false;
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
   document.getElementById("btnPlay").textContent = "Play";
@@ -227,6 +233,7 @@ function togglePlay() {
   playing = !playing;
   document.getElementById("btnPlay").textContent = playing ? "Pause" : "Play";
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  if (!playing) { prevFrame = null; animDurMs = 0; }
   if (playing) playTimer = setInterval(() => stepFrame(1), 360);
 }
 
@@ -240,6 +247,8 @@ function onScrub(val) {
 }
 
 function onFileChange(p) {
+  frameRequestSeq++;
+  liveMotion.reset();
   selectedFile = p; curIndex = 0; curFrame = null; prevFrame = null;
   mouseColorMap.clear(); setFollow(null);
   fetchFrame(mode === "live" ? -1 : 0, false);
@@ -258,26 +267,40 @@ async function loadFiles(keep = false) {
 
 async function fetchFrame(idx, animate = true) {
   if (!selectedFile) return;
-  const res = await fetch(`api/frame?file=${encodeURIComponent(selectedFile)}&index=${idx}`);
-  if (!res.ok) return;
-  const d = await res.json();
-  const nextTotal = d.total_frames || 0;
-  const nextIdx = d.index || 0;
-  const firstLoad = !curFrame;
-  const changed = firstLoad || nextIdx !== curIndex || (d.frame && curFrame && d.frame.turnNo !== curFrame.turnNo);
-  totalFrames = nextTotal;
-  curIndex = nextIdx;
-  document.getElementById("scrubber").max = Math.max(0, totalFrames - 1);
-  document.getElementById("scrubber").value = curIndex;
-  document.getElementById("frameCounter").textContent = `${totalFrames ? curIndex + 1 : 0} / ${totalFrames}`;
-  if (!changed) return;
+  const sequence = ++frameRequestSeq, file = selectedFile, requestedMode = mode;
+  frameRequestsPending++;
+  try {
+    const res = await fetch(`api/frame?file=${encodeURIComponent(file)}&index=${idx}`);
+    if (!res.ok) return;
+    const d = await res.json();
+    if (sequence !== frameRequestSeq || file !== selectedFile || requestedMode !== mode) return;
+    const nextTotal = d.total_frames || 0;
+    const nextIdx = d.index || 0;
+    const firstLoad = !curFrame;
+    const changed = firstLoad || (mode === "live" && !liveMotion.frame) || nextIdx !== curIndex || (d.frame && curFrame &&
+      (d.frame.turnNo !== curFrame.turnNo || d.frame.roundId !== curFrame.roundId));
+    totalFrames = nextTotal;
+    curIndex = nextIdx;
+    document.getElementById("scrubber").max = Math.max(0, totalFrames - 1);
+    document.getElementById("scrubber").value = curIndex;
+    document.getElementById("frameCounter").textContent = `${totalFrames ? curIndex + 1 : 0} / ${totalFrames}`;
+    if (!changed) return;
 
-  prevFrame = curFrame;
-  curFrame = d.frame;
-  animStartMs = performance.now();
-  animDurMs = animate ? (playing ? 320 : 850) : 0;
-  if (firstLoad) resetCamera();
-  renderTelemetry();
+    prevFrame = curFrame;
+    curFrame = d.frame;
+    animStartMs = performance.now();
+    animDurMs = animate ? (playing ? 320 : 850) : 0;
+    if (mode === "live" && curFrame && (!liveMotion.frame || changed)) {
+      liveMotion.set(curFrame, animStartMs, !animate);
+    }
+    if (!animate) prevFrame = null;
+    if (firstLoad) resetCamera();
+    renderTelemetry();
+  } catch (error) {
+    console.warn("Frame request failed", error);
+  } finally {
+    frameRequestsPending--;
+  }
 }
 
 function inferExitCenter(f) {
@@ -807,7 +830,8 @@ function renderFrame() {
     if (!curP) continue;
     const pm = prevMap.get(mid);
     const prevP = pm ? pm.position : prevOverlay[mid];
-    const pose = interpPoseAlongPath(prevP, curP, prevPaths[mid], alpha, m.facing);
+    const pose = mode === "live" ? (liveMotion.pose(`mouse:${mid}`, nowMs) || {pos:curP, angle:facingToAngle(m.facing)})
+      : interpPoseAlongPath(prevP, curP, prevPaths[mid], alpha, m.facing);
     liveMice.push({ id: mid, raw: m, x: pose.pos[0], y: pose.pos[1], angle: pose.angle });
   }
   lastRenderedMice = liveMice;
@@ -1024,10 +1048,12 @@ function renderFrame() {
 
   // Катящиеся шары (+ вектор движения на 6 клеток вперёд)
   const prevTraps = (prevFrame && prevFrame.traps) || [];
-  for (const tr of curFrame.traps || []) {
+  for (const [ballIndex, tr] of (curFrame.traps || []).entries()) {
     const p = tr.position || tr; if (!p) continue;
     let drawX = p[0], drawY = p[1];
-    if (alpha < 1 && prevTraps.length) {
+    const ballPose = mode === "live" ? liveMotion.pose(`ball:${ballIndex}`, nowMs) : null;
+    if (ballPose) { drawX = ballPose.pos[0]; drawY = ballPose.pos[1]; }
+    else if (mode !== "live" && alpha < 1 && prevTraps.length) {
       let bestP = null, bestD = 9;
       for (const pt of prevTraps) {
         const pp = pt.position || pt;
@@ -1039,7 +1065,8 @@ function renderFrame() {
     }
     const cx = sx(drawX), cy = sy(drawY);
     if (layers.balls && tr.facing && DIRS[String(tr.facing).toLowerCase()]) {
-      const dv = DIRS[String(tr.facing).toLowerCase()];
+      const dv = ballPose ? [Math.round(Math.cos(ballPose.angle)), Math.round(Math.sin(ballPose.angle))]
+        : DIRS[String(tr.facing).toLowerCase()];
       const ex = sx(drawX + dv[0] * 6), ey = sy(drawY + dv[1] * 6);
       ctx.save();
       ctx.strokeStyle = "rgba(236, 72, 153, 0.6)";
@@ -1074,7 +1101,9 @@ function renderFrame() {
     const pe = prevEnemyMap.get(String(en.id));
     let ex = p[0], ey = p[1];
     let eAng = facingToAngle(en.facing, 0);
-    if (pe && pe.position) {
+    const enemyPose = mode === "live" ? liveMotion.pose(`enemy:${en.id}`, nowMs) : null;
+    if (enemyPose) { ex = enemyPose.pos[0]; ey = enemyPose.pos[1]; eAng = enemyPose.angle; }
+    else if (mode !== "live" && pe && pe.position) {
       const d = Math.abs(p[0] - pe.position[0]) + Math.abs(p[1] - pe.position[1]);
       if (d > 0 && d <= 15) {
         ex = pe.position[0] + (p[0] - pe.position[0]) * alpha;
@@ -1135,7 +1164,7 @@ function renderFrame() {
 
 resize();
 loadFiles(false);
-setInterval(() => { if (mode === "live" && selectedFile) fetchFrame(-1, true); }, 450);
+setInterval(() => { if (mode === "live" && selectedFile && !frameRequestsPending) fetchFrame(-1, true); }, 450);
 requestAnimationFrame(renderFrame);
 </script>
 </body>

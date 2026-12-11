@@ -127,6 +127,28 @@ bash cli.sh build console      # пересобрать саму консоль
 
 После пересборки нажмите **Restart** только у обновлённого контейнера во вкладке **Containers**.
 
+### Сервисы для мира с произвольным slug
+
+Поле Entrypoint у World задаёт скрипт бота. Для dashboard, visualizer и
+scheduler пустой Entrypoint у Image означает путь по шаблону
+`console/<service>/<world_slug>/...`. Если новый мир использует код другой
+игры, задайте Entrypoint отдельно у каждого такого Image.
+
+Например, для мира `local`, работающего по протоколу DatsEscape:
+
+| Kind | Entrypoint у Image | Extra Arguments |
+|---|---|---|
+| visualizer | `console/visualizers/datsescape/visualizer.py` | `--logs-dir logs/local` |
+| dashboard | `console/dashboards/datsescape/dashboard.py` | |
+| scheduler | `console/round_runners/datsescape/scheduler.py` | |
+
+Для visualizer каталог должен совпадать с каталогом записей бота.
+Консольный бот мира `local` пишет в `logs/local/<log_name>/`, а скрипт
+`run_stadescape_bot.sh` — в `logs/stadescape/bot/`. Для мира со slug
+`stadescape` и консольного бота используйте `--logs-dir logs/stadescape`.
+Эти параметры меняются через **Images → Edit**; затем сохраните настройки
+и перезапустите контейнер. Пересборка образа при изменении параметров не нужна.
+
 ### 4. Прочие команды CLI
 
 ```bash
