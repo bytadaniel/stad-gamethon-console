@@ -389,6 +389,13 @@ class MapMemory:
             self.exit_pos = (sum(xs) // len(xs), sum(ys) // len(ys))
         else:
             map_size = _pt(state.get("mapSize") or state.get("arenaSize") or state.get("size"))
+            # E: кадры без size (часть реплеев) не должны сдвигать центр 455 -> 450-догадку
+            if cfg.FLAGS.evac_goals:
+                if map_size is not None:
+                    self.e_map_size = map_size
+                else:
+                    map_size = getattr(self, "e_map_size", None)
+            # E: end
             if map_size is not None and map_size[0] > 10 and map_size[1] > 10:
                 self.exit_pos = (map_size[0] // 2, map_size[1] // 2)
             else:
@@ -961,6 +968,10 @@ def plan_moves_with_paths(
     turn_no = int(state.get("turnNo") or 0)
     if flags.trap_layer:
         traps.on_update(state, memory)
+    # E: кольцо-магистраль и поле расстояний от выхода
+    if flags.evac_goals:
+        goals.on_update(state, memory)
+    # E: end
 
     # --- B: шары ---
     ball_danger = balls.danger(state, memory, turn_no) if flags.ball_rails else None
