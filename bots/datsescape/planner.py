@@ -1415,6 +1415,8 @@ def plan_moves_with_paths(
                     memory.last_goal[mid] = full_path[-1]
 
         step_path = full_path[:speed]
+        if col_role == column.SCOUT and not must_evacuate:  # D: поводок — не отрываться от ведомых
+            step_path = column.leash_trim(column_plan, mid, step_path, memory)
 
         # Останавливаемся ровно на клетке эвакуации 5x5, чтобы не проскочить её сквозь
         stopped_on_exit = False

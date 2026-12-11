@@ -182,5 +182,82 @@ class FollowerMovementTests(ColumnTestBase):
         self.assertNotIn("FOLLOWER", set(mem.mouse_roles.values()))
 
 
+class LeashTests(ColumnTestBase):
+    def _mem(self) -> MapMemory:
+        mem = MapMemory()
+        mem.round_id = "r-leash"
+        mem.exit_pos = (455, 455)
+        mem.cells.update((x, y) for x in range(0, 61) for y in range(0, 3))
+        return mem
+
+    def _plan(self, mem, scout_pos, follower_pos):
+        mice = [mouse("s", scout_pos, cap=1)] + [mouse(f"f{i}", p) for i, p in enumerate(follower_pos)]
+        plan = column.plan_turn(mice, mem, 10)
+        self.assertEqual(plan.scouts, ["s"])
+        return plan
+
+    def test_trims_path_to_leash(self) -> None:
+        mem = self._mem()
+        plan = self._plan(mem, (8, 1), [(0, 1), (1, 1)])
+        path = [(x, 1) for x in range(9, 14)]
+        out = column.leash_trim(plan, "s", list(path), mem)
+        # ближайший ведомый в (1,1): последняя допустимая клетка — x=11
+        self.assertEqual(out, [(9, 1), (10, 1), (11, 1)])
+
+    def test_waits_when_beyond_leash(self) -> None:
+        mem = self._mem()
+        plan = self._plan(mem, (30, 1), [(0, 1)])
+        self.assertEqual(column.leash_trim(plan, "s", [(x, 1) for x in range(31, 36)], mem), [])
+        # шаг назад к ведомым, вернувшийся в радиус поводка, разрешён
+        back = [(x, 1) for x in range(29, 9, -1)][:20]
+        self.assertEqual(column.leash_trim(plan, "s", back, mem)[-1], (10, 1))
+
+    def test_no_effect_within_leash_or_without_followers(self) -> None:
+        mem = self._mem()
+        plan = self._plan(mem, (2, 1), [(0, 1)])
+        path = [(x, 1) for x in range(3, 8)]
+        self.assertEqual(column.leash_trim(plan, "s", list(path), mem), path)
+        solo = column.plan_turn([mouse("s", (30, 1))], self._mem(), 10)
+        self.assertEqual(column.leash_trim(solo, "s", list(path), mem), path)
+        self.assertEqual(column.leash_trim(None, "s", list(path), mem), path)
+
+    def test_leash_released_when_followers_cannot_close(self) -> None:
+        mem = self._mem()
+        plan = self._plan(mem, (30, 1), [(0, 1)])
+        path = [(31, 1)]
+        for _ in range(column.LEASH_STALL_TURNS):
+            self.assertEqual(column.leash_trim(plan, "s", list(path), mem), [])
+        self.assertEqual(column.leash_trim(plan, "s", list(path), mem), path)
+
+    def test_planner_scout_held_and_followers_close_gap(self) -> None:
+        mem = MapMemory()
+        mem.round_id = "r-col"
+        mem.verified_safe.update((x, 1) for x in range(0, 31))
+        mice = [mouse("s", (30, 1), cap=1), mouse("f0", (0, 1)), mouse("f1", (1, 1))]
+        st = {
+            "roundId": "r-col", "turnNo": 50, "mapSize": [911, 911],
+            "cells": [[x, y] for x in range(0, 41) for y in range(0, 3)], "mice": mice,
+        }
+        _, paths = plan_moves_with_paths(st, mem)
+        self.assertNotIn("s", {m for m, p in paths.items() if len(p) > 1}, "scout beyond leash must wait")
+        for mid, start in (("f0", 0), ("f1", 1)):
+            self.assertEqual(paths[mid][-1][0] - start, 5, f"{mid} closes the gap at full speed")
+
+    def test_follower_catch_up_ignores_exit_pull_and_far_loot(self) -> None:
+        mem = MapMemory()
+        mem.round_id = "r-col"
+        mem.exit_pos = (0, 455)  # выход «позади-сбоку»: без догонялок тянул бы в сторону
+        mem.verified_safe.update((x, 1) for x in range(0, 31))
+        mem.verified_safe.update((5, y) for y in range(1, 3))
+        mem.cells.update(mem.verified_safe)
+        mem.coins[(5, 2)] = 1  # лут в 5 шагах — при догонялках не берём
+        mice = [mouse("s", (30, 1), cap=1), mouse("f0", (0, 1))]
+        plan = column.plan_turn(mice, mem, 50)
+        path = column.follower_path(plan, mice[1], mem, set(), {}, set(), False)
+        self.assertNotIn((5, 2), path)
+        self.assertEqual(path[-1][1], 1)
+        self.assertGreaterEqual(path[-1][0], 29)
+
+
 if __name__ == "__main__":
     unittest.main()

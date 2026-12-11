@@ -28,6 +28,10 @@ FOLLOWER_EVAC_LOOT_RADIUS = 4 # то же при эвакуации
 ANCHOR_EXIT_WEIGHT = 0.3      # притяжение цели ведомого к выходу (в доле от притяжения к разведчику)
 MAX_EXPANSIONS = 5000         # предел Дейкстры по слою на одну мышь
 DANGER_PEN = 5.0              # штраф клетки (рельса шара и т.п.), с которого ведомый сходит со слоя на 1 шаг
+LEASH = 10                    # разведчик заканчивает ход не дальше LEASH шагов (BFS по известным клеткам) от ближайшего ведомого
+LEASH_SEARCH = 2 * LEASH      # глубина BFS от ведомых; дальше — «за поводком»
+LEASH_STALL_TURNS = 4         # разведчик удержан столько ходов, а разрыв не сокращается -> поводок снимается
+FOLLOWER_CATCHUP_LOOT_RADIUS = 2  # радиус лута ведомого, пока разведчик дальше LEASH/2 (догоняем, не собираем)
 
 SCOUT = "SCOUT"
 FOLLOWER = "FOLLOWER"
@@ -173,6 +177,74 @@ def adjust_costs(plan: Any, mouse: Dict[str, Any], costs: Any, memory: Any) -> N
     return None
 
 
+def _leash_dist(plan: ColumnPlan, mid: str, extra: List[Vec2], memory: Any) -> Dict[Vec2, int]:
+    """Многоисточниковая BFS от ведомых по известным проходимым клеткам (+ клетки пути разведчика,
+    т.к. он может шагнуть в туман), глубина <= LEASH_SEARCH. Manhattan не годится: в лабиринте
+    за стеной «рядом» может быть 40 шагов обхода; BFS ограничена ~2*20^2 клетками — дёшево."""
+    walls, traps, cells = memory.walls, memory.known_traps, memory.cells
+    extra_set = set(extra)
+    dist: Dict[Vec2, int] = {}
+    q: List[Vec2] = []
+    for fid in plan.followers:
+        p = plan.positions.get(fid)
+        if p is not None and p not in dist:
+            dist[p] = 0
+            q.append(p)
+    i = 0
+    while i < len(q):
+        cur = q[i]
+        i += 1
+        d = dist[cur]
+        if d >= LEASH_SEARCH:
+            continue
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nb = (cur[0] + dx, cur[1] + dy)
+            if nb in dist or nb in walls or nb in traps or (nb not in cells and nb not in extra_set):
+                continue
+            dist[nb] = d + 1
+            q.append(nb)
+    return dist
+
+
+def leash_trim(plan: Optional[ColumnPlan], mid: str, step_path: List[Vec2], memory: Any) -> List[Vec2]:
+    """Поводок разведчика: ход заканчивается не дальше LEASH от ближайшего ведомого.
+
+    Путь обрезается до последней клетки в пределах поводка; если разведчик уже за поводком —
+    ждёт ([]). Нет ведомых / не разведчик -> путь без изменений. Если разведчика держат
+    LEASH_STALL_TURNS ходов, а разрыв не сокращается (ведомые не могут подойти), поводок снимается
+    до тех пор, пока разрыв снова не станет <= LEASH.
+    """
+    if plan is None or mid not in plan.scouts or not plan.followers or not step_path:
+        return step_path
+    pos = plan.positions.get(mid)
+    if pos is None:
+        return step_path
+    dist = _leash_dist(plan, mid, step_path, memory)
+    far = LEASH_SEARCH + 1
+    cur_gap = dist.get(pos, far)
+    st = getattr(memory, "column_state", None)
+    leash = st.setdefault("leash", {}) if isinstance(st, dict) else {}
+    rec = leash.get(mid) or {"held": 0, "gap": far}
+    if cur_gap <= LEASH:
+        rec = {"held": 0, "gap": cur_gap}
+    elif rec["held"] >= LEASH_STALL_TURNS:
+        leash[mid] = rec  # ведомые не подтягиваются — не держим отряд на месте
+        return step_path
+    keep = 0
+    for i, cell in enumerate(step_path):
+        if dist.get(cell, far) <= LEASH:
+            keep = i + 1
+    if keep < len(step_path):
+        rec = {"held": rec["held"] + 1 if cur_gap >= rec["gap"] else 0, "gap": cur_gap}  # сравнение с прошлым ходом
+        # Ожидание на поводке — не застревание: не даём детектору пометить цель проваленной
+        getattr(memory, "stuck_turns", {}).pop(mid, None)
+        trail = getattr(memory, "recent_trail", {}).get(mid)
+        if trail is not None:
+            trail.clear()
+    leash[mid] = rec
+    return step_path[:keep]
+
+
 def _loot_value(cell: Vec2, mouse: Dict[str, Any], memory: Any) -> float:
     coins, cheese = _pocket(mouse)
     eq = _eq(mouse)
@@ -262,8 +334,14 @@ def follower_path(
         out.reverse()
         return out
 
+    # Разведчик дальше LEASH/2 — догоняем: лут только по пути, без притяжения к выходу
+    anchor0 = plan.anchor() if plan else None
+    catch_up = not must_evacuate and anchor0 is not None and _manhattan(pos, anchor0) > LEASH // 2
+
     # 1) Лут
     radius = FOLLOWER_EVAC_LOOT_RADIUS if must_evacuate else FOLLOWER_LOOT_RADIUS
+    if catch_up:
+        radius = min(radius, FOLLOWER_CATCHUP_LOOT_RADIUS)
     best: Optional[Tuple[float, Vec2]] = None
     if has_loot:
         for cell in list(done) + [c for c in loot_edges if c in memory.coins or c in memory.cheese or c in memory.equipment]:
@@ -289,7 +367,8 @@ def follower_path(
     # 2) Эвакуация — к выходу по слою; 3) иначе — к разведчику (или к выходу, если его нет)
     exit_pos: Vec2 = getattr(memory, "exit_pos", (0, 0))
     exit_cells = getattr(memory, "exit_cells", set()) or set()
-    anchor = None if must_evacuate else (plan.anchor() if plan else None)
+    anchor = None if must_evacuate else anchor0
+    exit_w = 0.0 if catch_up else ANCHOR_EXIT_WEIGHT
 
     def score(cell: Vec2) -> Tuple[float, float]:
         end_pen = penalties.get(cell, 0.0)
@@ -297,7 +376,7 @@ def follower_path(
             in_exit = 0 if cell in exit_cells else 1
             return (in_exit * 1e6 + _manhattan(cell, exit_pos) + end_pen, dist[cell])
         return (
-            _manhattan(cell, anchor) + ANCHOR_EXIT_WEIGHT * _manhattan(cell, exit_pos) + end_pen,
+            _manhattan(cell, anchor) + exit_w * _manhattan(cell, exit_pos) + end_pen,
             dist[cell],
         )
 
