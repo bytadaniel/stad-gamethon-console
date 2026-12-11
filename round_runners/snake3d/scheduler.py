@@ -109,17 +109,20 @@ def decide_scheduler_action(
 
 
 class HttpJsonClient:
-    def __init__(self, base_url: str, token: str = "") -> None:
+    def __init__(self, base_url: str, token: str = "", *, console_token: str = "") -> None:
         parsed = urllib.parse.urlparse(base_url.strip())
         self.scheme = parsed.scheme or "http"
         self.netloc = parsed.netloc
         self.base_path = parsed.path.rstrip("/")
         self.token = token.strip()
+        self.console_token = console_token
 
     def request(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         headers: dict[str, str] = {"Accept-Encoding": "gzip, deflate", "Connection": "close"}
         if self.token:
             headers["X-Auth-Token"] = self.token
+        if self.console_token:
+            headers["Authorization"] = f"Bearer {self.console_token}"
         raw_body: bytes | None = None
         if body is not None:
             raw_body = json.dumps(body).encode("utf-8")
@@ -236,7 +239,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _stop)
 
     game_client = HttpJsonClient(args.host, args.token)
-    console_client = HttpJsonClient(args.console_url)
+    console_client = HttpJsonClient(args.console_url, console_token=os.environ.get("BOT_CONSOLE_API_TOKEN", ""))
     print(
         f"[Scheduler] watching host={args.host} target={args.target_image_id} console={args.console_url}",
         flush=True,

@@ -246,6 +246,7 @@ class BotManager:
 
     def __init__(self, root_dir: Path, db_path: Path | None = None) -> None:
         self.root_dir = root_dir
+        self.console_api_token = ""
         self.storage = ConsoleStorage(db_path or (root_dir / "tmp" / "bot_console.db"))
         self._runtimes: dict[str, ImageRuntime] = {}
         self._lock = threading.RLock()
@@ -553,6 +554,9 @@ class BotManager:
         )
         docker_net = os.environ.get("BOT_CONSOLE_DOCKER_NETWORK", "").strip()
         net_args = ["--network", docker_net] if docker_net else []
+        service_env = []
+        if img.get("kind") == "scheduler" and self.console_api_token:
+            service_env = ["-e", "BOT_CONSOLE_API_TOKEN"]
 
         docker_cmd = [
             "docker",
@@ -567,11 +571,15 @@ class BotManager:
             "PYTHONUNBUFFERED=1",
             "-e",
             f"BOT_ROUND_ID={img.get('round_id', '')}",
+            *service_env,
             resolve_docker_image(img),
             "python3",
             *script_args,
         ]
-        res = subprocess.run(docker_cmd, capture_output=True, text=True, check=False)
+        child_env = os.environ.copy()
+        # Docker reads the value from its own environment, keeping it out of argv.
+        child_env["BOT_CONSOLE_API_TOKEN"] = self.console_api_token
+        res = subprocess.run(docker_cmd, capture_output=True, text=True, check=False, env=child_env)
         if res.returncode != 0:
             err = res.stderr.strip() or f"docker run failed ({res.returncode})"
             with rt.lock:

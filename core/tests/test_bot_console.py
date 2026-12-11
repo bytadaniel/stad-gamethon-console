@@ -390,7 +390,7 @@ class BotConsoleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             mgr = BotManager(root_dir=root, db_path=root / "console.db")
-            handler_cls = make_handler(mgr)
+            handler_cls = make_handler(mgr, auth_enabled=False)
             try:
                 st, w_resp = self._call_handler(
                     handler_cls,
@@ -442,6 +442,55 @@ class BotConsoleTests(unittest.TestCase):
                 self.assertEqual(i_resp["image"]["host_url"], "https://games.datsteam.dev")
             finally:
                 mgr.shutdown_all()
+
+
+    def test_http_auth_blocks_unauthenticated_and_allows_login(self) -> None:
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mgr = BotManager(root_dir=root, db_path=root / "console.db")
+            handler_cls = make_handler(mgr, auth_enabled=True, auth_user="admin", auth_pass="s3cr3t")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                conn.request("GET", "/")
+                r1 = conn.getresponse()
+                body1 = r1.read().decode("utf-8")
+                self.assertEqual(r1.status, 401)
+                self.assertIn("Sign In", body1)
+
+                conn.request("GET", "/api/worlds")
+                r2 = conn.getresponse()
+                r2.read()
+                self.assertEqual(r2.status, 401)
+
+                conn.request("POST", "/api/login", body=json.dumps({"username": "admin", "password": "wrong"}), headers={"Content-Type": "application/json"})
+                r3 = conn.getresponse()
+                r3.read()
+                self.assertEqual(r3.status, 401)
+
+                conn.request("POST", "/api/login", body=json.dumps({"username": "admin", "password": "s3cr3t"}), headers={"Content-Type": "application/json"})
+                r4 = conn.getresponse()
+                r4.read()
+                self.assertEqual(r4.status, 200)
+                set_cookie = r4.getheader("Set-Cookie") or ""
+                self.assertIn("HttpOnly", set_cookie)
+                cookie_kv = set_cookie.split(";", 1)[0]
+
+                conn.request("GET", "/api/worlds", headers={"Cookie": cookie_kv})
+                r5 = conn.getresponse()
+                r5.read()
+                self.assertEqual(r5.status, 200)
+                conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

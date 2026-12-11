@@ -44,6 +44,9 @@ services:
       BOT_CONSOLE_VOLUMES_FROM: datsescape-console
       BOT_CONSOLE_DOCKER_NETWORK: datsescape-console-net
       BOT_CONSOLE_KEEP_CONTAINERS: "1"
+      CONSOLE_AUTH_USER: ${CONSOLE_AUTH_USER:-admin}
+      CONSOLE_AUTH_PASS: ${CONSOLE_AUTH_PASS:-}
+      CONSOLE_AUTH_COOKIE_SECURE: ${CONSOLE_AUTH_COOKIE_SECURE:-0}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:

@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import http.client
 import json
 import os
+import secrets
 import signal
 import sys
+import threading
+import time
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -16,10 +21,92 @@ from runners import BotManager, is_docker_available
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+SESSION_COOKIE = "stad_console_session"
+SESSION_TTL_SEC = 86400
+LOGIN_WINDOW_SEC = 60
+LOGIN_MAX_FAILURES = 5
+
+LOGIN_HTML = b"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Stad Gamethon Console - Sign In</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0b0f14; color:#e6edf3; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    .card { width:100%; max-width:360px; background:#161c24; border:1px solid #262f3b; border-radius:10px; padding:24px; box-shadow:0 20px 50px rgba(0,0,0,0.45); }
+    h1 { margin:0 0 6px; font-size:18px; font-weight:700; }
+    p { margin:0 0 18px; font-size:12px; color:#8b949e; }
+    label { display:block; font-size:12px; color:#cbd5e1; margin-bottom:5px; }
+    input { width:100%; padding:9px 11px; margin-bottom:14px; background:#0e1319; border:1px solid #262f3b; border-radius:6px; color:#e6edf3; font-size:13px; }
+    input:focus { outline:none; border-color:#3b82f6; }
+    button { width:100%; padding:10px; background:#2563eb; border:0; border-radius:6px; color:#fff; font-size:13px; font-weight:600; cursor:pointer; }
+    button:hover { background:#1d4ed8; }
+    .err { display:none; margin-top:12px; padding:8px 10px; border-radius:6px; background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.4); color:#fca5a5; font-size:12px; }
+  </style>
+</head>
+<body>
+  <form class="card" id="loginForm">
+    <h1>Stad Gamethon Console</h1>
+    <p>Authentication required to access console and controls.</p>
+    <label for="u">Username</label>
+    <input id="u" name="username" autocomplete="username" required autofocus />
+    <label for="p">Password</label>
+    <input id="p" name="password" type="password" autocomplete="current-password" required />
+    <button type="submit">Sign In</button>
+    <div class="err" id="errBox">Invalid username or password</div>
+  </form>
+  <script>
+    document.getElementById("loginForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errBox = document.getElementById("errBox");
+      errBox.style.display = "none";
+      const res = await fetch("/api/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          username: document.getElementById("u").value,
+          password: document.getElementById("p").value
+        })
+      });
+      if (res.ok) { location.replace("/"); }
+      else {
+        errBox.textContent = res.status === 429 ? "Too many attempts. Try again in a minute." : "Invalid username or password";
+        errBox.style.display = "block";
+      }
+    });
+  </script>
+</body>
+</html>"""
 
 
-def make_handler(manager: BotManager) -> type[BaseHTTPRequestHandler]:
-    """Создаёт HTTP-обработчик, привязанный к экземпляру BotManager."""
+def make_handler(
+    manager: BotManager,
+    *,
+    auth_enabled: bool = True,
+    auth_user: str | None = None,
+    auth_pass: str | None = None,
+    cookie_secure: bool | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    """Создаёт HTTP-обработчик, привязанный к экземпляру BotManager и серверной авторизации."""
+    expected_user = (auth_user if auth_user is not None else os.environ.get("CONSOLE_AUTH_USER", "admin")).strip() or "admin"
+    expected_pass = auth_pass if auth_pass is not None else os.environ.get("CONSOLE_AUTH_PASS", "")
+    if auth_enabled and (not expected_pass.strip() or expected_pass == "change-me-now"):
+        raise ValueError("Set CONSOLE_AUTH_PASS to a private password before starting the console")
+    if cookie_secure is None:
+        cookie_secure = os.environ.get("CONSOLE_AUTH_COOKIE_SECURE", "0") == "1"
+    cookie_flags = "; HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if cookie_secure else "")
+    # Stable across restarts so already running schedulers can reconnect.
+    service_token = (
+        hmac.new(expected_pass.encode("utf-8"), b"stad-console-scheduler-v1", "sha256").hexdigest()
+        if auth_enabled else ""
+    )
+    manager.console_api_token = service_token
+
+    sessions: dict[str, float] = {}
+    login_failures: dict[str, list[float]] = {}
+    sessions_lock = threading.Lock()
 
     class ConsoleHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -27,12 +114,22 @@ def make_handler(manager: BotManager) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def end_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Referrer-Policy", "same-origin")
+            super().end_headers()
+
         def _send_json(self, status: int, payload: Any) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if status >= 400:
+                # Rejected requests may still have an unread body.
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(body)
 
@@ -40,8 +137,57 @@ def make_handler(manager: BotManager) -> type[BaseHTTPRequestHandler]:
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html_bytes)))
+            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(html_bytes)
+
+        def _is_authenticated(self) -> bool:
+            if not auth_enabled:
+                return True
+            if urlparse(self.path).path.startswith("/api/"):
+                supplied = self.headers.get("Authorization", "")
+                if hmac.compare_digest(supplied.encode("utf-8"), f"Bearer {service_token}".encode("utf-8")):
+                    return True
+            token = self._session_token()
+            now = time.monotonic()
+            with sessions_lock:
+                exp = sessions.get(token)
+                if exp is None or exp <= now:
+                    sessions.pop(token, None)
+                    return False
+                return True
+
+        def _session_token(self) -> str:
+            raw_cookie = self.headers.get("Cookie", "")
+            if not raw_cookie:
+                return ""
+            cookie: SimpleCookie[str] = SimpleCookie()
+            try:
+                cookie.load(raw_cookie)
+            except Exception:
+                return ""
+            morsel = cookie.get(SESSION_COOKIE)
+            return morsel.value if morsel else ""
+
+        def _require_same_origin(self) -> bool:
+            origin = self.headers.get("Origin")
+            foreign = self.headers.get("Sec-Fetch-Site", "").lower() == "cross-site"
+            if origin:
+                parsed_origin = urlparse(origin)
+                foreign = foreign or (
+                    parsed_origin.scheme not in ("http", "https")
+                    or parsed_origin.netloc.lower() != self.headers.get("Host", "").lower()
+                )
+            if foreign:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request rejected"})
+                return False
+            return True
+
+        def _require_auth_api(self) -> bool:
+            if self._is_authenticated():
+                return True
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+            return False
 
         def _read_json_body(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
@@ -56,6 +202,13 @@ def make_handler(manager: BotManager) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:  # noqa: N802
             parsed = urlparse(self.path)
             path = parsed.path
+            if not self._is_authenticated():
+                if path.startswith("/api/"):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
+                else:
+                    self._send_html(HTTPStatus.UNAUTHORIZED, LOGIN_HTML)
+                return
+
             qs = parse_qs(parsed.query)
             world_id = qs.get("world_id", [None])[0]
             team_id = qs.get("team_id", [None])[0]
@@ -137,7 +290,86 @@ def make_handler(manager: BotManager) -> type[BaseHTTPRequestHandler]:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._require_same_origin():
+                return
             path = urlparse(self.path).path
+            if path == "/api/login":
+                now = time.monotonic()
+                ip = self.client_address[0]
+                # Prune both maps; reserve an attempt before reading credentials.
+                with sessions_lock:
+                    for key, expiry in list(sessions.items()):
+                        if expiry <= now:
+                            del sessions[key]
+                    for key, attempts in list(login_failures.items()):
+                        recent = [t for t in attempts if t > now - LOGIN_WINDOW_SEC]
+                        if recent:
+                            login_failures[key] = recent
+                        else:
+                            del login_failures[key]
+                    attempts = login_failures.setdefault(ip, [])
+                    limited = len(attempts) >= LOGIN_MAX_FAILURES
+                    if not limited:
+                        attempts.append(now)
+                if limited:
+                    self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+                    self.send_header("Retry-After", str(LOGIN_WINDOW_SEC))
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    self.end_headers()
+                    return
+                try:
+                    if int(self.headers.get("Content-Length", "0")) > 4096:
+                        raise ValueError("Login body too large")
+                    data = self._read_json_body()
+                except Exception:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON"})
+                    return
+                user = str(data.get("username", ""))
+                pw = str(data.get("password", ""))
+                user_ok = hmac.compare_digest(user.encode("utf-8"), expected_user.encode("utf-8"))
+                pass_ok = hmac.compare_digest(pw.encode("utf-8"), expected_pass.encode("utf-8"))
+                if auth_enabled and user_ok and pass_ok:
+                    token = secrets.token_urlsafe(32)
+                    with sessions_lock:
+                        sessions[token] = time.monotonic() + SESSION_TTL_SEC
+                        login_failures.pop(ip, None)
+                        sessions.pop(self._session_token(), None)
+                    body = json.dumps({"ok": True}).encode("utf-8")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header(
+                        "Set-Cookie",
+                        f"{SESSION_COOKIE}={token}{cookie_flags}; Max-Age={SESSION_TTL_SEC}",
+                    )
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid credentials"})
+                return
+
+            if path == "/api/logout":
+                with sessions_lock:
+                    sessions.pop(self._session_token(), None)
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Set-Cookie", f"{SESSION_COOKIE}={cookie_flags}; Max-Age=0")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if not self._require_auth_api():
+                return
+
             parts = [p for p in path.split("/") if p]
 
             try:
@@ -194,6 +426,10 @@ def make_handler(manager: BotManager) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
         def do_PATCH(self) -> None:  # noqa: N802
+            if not self._require_same_origin():
+                return
+            if not self._require_auth_api():
+                return
             path = urlparse(self.path).path
             parts = [p for p in path.split("/") if p]
             if len(parts) != 3 or parts[0] != "api":
@@ -224,6 +460,10 @@ def make_handler(manager: BotManager) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
 
         def do_DELETE(self) -> None:  # noqa: N802
+            if not self._require_same_origin():
+                return
+            if not self._require_auth_api():
+                return
             path = urlparse(self.path).path
             parts = [p for p in path.split("/") if p]
             if len(parts) != 3 or parts[0] != "api":

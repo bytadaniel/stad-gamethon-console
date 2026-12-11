@@ -301,6 +301,7 @@
     <div class="nav-right">
       <span id="metaInfo">Loading...</span>
       <button onclick="refreshAll()">Refresh</button>
+      <button onclick="logout()">Sign Out</button>
     </div>
   </header>
 
@@ -718,11 +719,17 @@ async function api(path, opts = {}) {
     ...opts,
   });
   const data = await res.json();
+  if (res.status === 401) location.replace("/");
   if (!res.ok) {
     showError(data.error || res.statusText);
     throw new Error(data.error || res.statusText);
   }
   return data;
+}
+
+async function logout() {
+  await api("/api/logout", { method: "POST" });
+  location.replace("/");
 }
 
 function openModal(id) { document.getElementById(id).classList.add("open"); }
