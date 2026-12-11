@@ -83,6 +83,37 @@ class DatsEscapeBotTests(unittest.TestCase):
         cmd, _ = plan_moves_with_paths(state, mem)
         self.assertEqual(cmd["mice"][0]["path"][-1], [0, 0])
 
+    def test_spawn_pocket_frontier_no_self_collision(self) -> None:
+        mem = MapMemory()
+        cells = [[x, y] for x in (177, 178, 179) for y in (110, 111)]
+        walls = [
+            [176, 109], [177, 109], [178, 109], [179, 109], [180, 109],
+            [176, 110], [180, 110],
+            [176, 111], [180, 111],
+        ]
+        mice = [
+            {"id": "m1", "position": [177, 110], "facing": "up", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 0}},
+            {"id": "m2", "position": [177, 111], "facing": "up", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 0}},
+            {"id": "m3", "position": [178, 110], "facing": "up", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 0}},
+            {"id": "m4", "position": [178, 111], "facing": "up", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 0}},
+            {"id": "m5", "position": [179, 111], "facing": "up", "speed": 5, "hp": 100, "pocket": {"coins": 0, "cheese": 0}},
+        ]
+        state = {
+            "roundId": "r-1",
+            "turnNo": 72,
+            "cells": cells,
+            "walls": walls,
+            "mice": mice,
+        }
+        cmd, _ = plan_moves_with_paths(state, mem)
+        moved = [c for c in cmd["mice"] if c.get("path")]
+        self.assertGreaterEqual(len(moved), 3)
+        # Ни одна мышь не должна шагать на клетку, занятую другой мышью до её ухода
+        dests = [tuple(c["path"][-1]) for c in moved]
+        self.assertEqual(len(dests), len(set(dests)))
+        # Передние мыши на y=111 должны шагнуть в неизвестность (y=112)
+        self.assertTrue(any(d[1] == 112 for d in dests))
+
 
 if __name__ == "__main__":
     unittest.main()

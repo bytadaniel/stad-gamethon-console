@@ -209,17 +209,40 @@ def plan_moves_with_paths(
 
     claimed_targets: set[Vec2] = set()
     reserved_ends: set[Vec2] = set()
+    current_positions: dict[str, Vec2] = {}
+    for m in mice:
+        mid = str(m.get("id", ""))
+        pos = _pt(m.get("position"))
+        if mid and pos is not None:
+            current_positions[mid] = pos
+    enemy_positions: set[Vec2] = {
+        ep for en in enemies if (ep := _pt(en.get("position"))) is not None
+    }
     commands: list[dict[str, Any]] = []
     bot_paths: dict[str, list[list[int]]] = {}
 
-    # Сортируем мышей: сначала с монетами (чтобы приоритетно эвакуироваться), затем остальные
-    ordered = sorted(mice, key=lambda m: _pocket_counts(m)[0], reverse=True)
+    def _free_neighbors(pos: Vec2) -> int:
+        taken = memory.walls | avoid | set(current_positions.values()) | enemy_positions
+        return sum(1 for dx, dy in ORTHO_STEPS if (pos[0] + dx, pos[1] + dy) not in taken)
+
+    # Сортируем мышей: сначала с монетами, затем тех, у кого больше свободных соседей (передние выходят первыми)
+    ordered = sorted(
+        mice,
+        key=lambda m: (
+            _pocket_counts(m)[0],
+            _free_neighbors(_pt(m.get("position")) or (0, 0)),
+        ),
+        reverse=True,
+    )
 
     for m in ordered:
         mid = str(m.get("id", ""))
         pos = _pt(m.get("position"))
         if not mid or pos is None:
             continue
+
+        other_occupied = {p for oid, p in current_positions.items() if oid != mid}
+        mouse_avoid = avoid | reserved_ends | other_occupied | enemy_positions
 
         hp = int(m.get("hp", 100))
         speed = max(1, int(m.get("speed", 5)))
@@ -231,6 +254,7 @@ def plan_moves_with_paths(
         if hp <= 50 and cheese > 0:
             commands.append({"id": mid, "heal": 1})
             reserved_ends.add(pos)
+            current_positions.pop(mid, None)
             continue
 
         # 2. Атакующий рывок по видимому сопернику
@@ -244,12 +268,15 @@ def plan_moves_with_paths(
             ep = _pt(best_enemy.get("position"))
             eid = str(best_enemy.get("id", ""))
             if ep is not None and eid and manhattan(pos, ep) <= dash_range + 1:
-                full = bfs_next_path(pos, ep, memory.walls, avoid, memory.cells, max_expansions=400)
+                full = bfs_next_path(
+                    pos, ep, memory.walls, avoid | reserved_ends | other_occupied, memory.cells, max_expansions=400
+                )
                 if full and full[-1] == ep and len(full) - 1 <= dash_range:
                     stop_cell = full[-2] if len(full) >= 2 else pos
-                    if stop_cell not in reserved_ends:
+                    if stop_cell not in reserved_ends and stop_cell not in other_occupied:
                         commands.append({"id": mid, "target": eid, "path": [list(p) for p in full]})
                         reserved_ends.add(stop_cell)
+                        current_positions.pop(mid, None)
                         bot_paths[mid] = [list(pos), *[list(p) for p in full]]
                         continue
 
@@ -266,18 +293,18 @@ def plan_moves_with_paths(
         else:
             candidates: list[tuple[float, Vec2]] = []
             for eq_pos, eq_type in memory.equipment.items():
-                if eq_pos in claimed_targets or eq_pos in avoid:
+                if eq_pos in claimed_targets or eq_pos in mouse_avoid:
                     continue
                 val = 18.0 if eq_type == "bags" else 14.0
                 d = manhattan(pos, eq_pos)
                 candidates.append((val / (d + 1.0), eq_pos))
             for c_pos, amt in memory.coins.items():
-                if c_pos in claimed_targets or c_pos in avoid:
+                if c_pos in claimed_targets or c_pos in mouse_avoid:
                     continue
                 d = manhattan(pos, c_pos)
                 candidates.append(((15.0 * amt) / (d + 1.0), c_pos))
             for ch_pos, amt in memory.cheese.items():
-                if ch_pos in claimed_targets or ch_pos in avoid:
+                if ch_pos in claimed_targets or ch_pos in mouse_avoid:
                     continue
                 d = manhattan(pos, ch_pos)
                 candidates.append(((6.0 * amt) / (d + 1.0), ch_pos))
@@ -287,34 +314,55 @@ def plan_moves_with_paths(
                 chosen_goal = candidates[0][1]
                 claimed_targets.add(chosen_goal)
             else:
-                # Исследуем границу карты в сторону центра
-                frontier = [
-                    c
-                    for c in memory.cells
-                    if c not in avoid
-                    and any((c[0] + dx, c[1] + dy) not in memory.cells and (c[0] + dx, c[1] + dy) not in memory.walls for dx, dy in ORTHO_STEPS)
-                ]
-                if frontier:
+                # Исследуем неизвестные клетки на границе карты в сторону центра
+                frontier_unknown: list[Vec2] = []
+                for c in memory.cells:
+                    for dx, dy in ORTHO_STEPS:
+                        nxt = (c[0] + dx, c[1] + dy)
+                        if (
+                            nxt not in memory.cells
+                            and nxt not in memory.walls
+                            and nxt not in mouse_avoid
+                            and nxt not in claimed_targets
+                        ):
+                            frontier_unknown.append(nxt)
+                if frontier_unknown:
                     chosen_goal = min(
-                        frontier,
+                        frontier_unknown,
                         key=lambda c: manhattan(pos, c) + manhattan(c, memory.exit_pos) * 0.35,
                     )
+                    claimed_targets.add(chosen_goal)
                 else:
                     chosen_goal = memory.exit_pos
 
-        full_path = bfs_next_path(pos, chosen_goal, memory.walls, avoid, memory.cells)
+        full_path = bfs_next_path(pos, chosen_goal, memory.walls, mouse_avoid, memory.cells)
         step_path = full_path[:speed]
 
         # Не заканчиваем путь на клетке, уже занятой другой своей мышью
-        while step_path and step_path[-1] in reserved_ends:
+        while step_path and (step_path[-1] in reserved_ends or step_path[-1] in other_occupied):
             step_path.pop()
 
         if step_path:
             reserved_ends.add(step_path[-1])
-            commands.append({"id": mid, "path": [list(p) for p in step_path]})
+            current_positions.pop(mid, None)
+            dx = step_path[-1][0] - (step_path[-2][0] if len(step_path) >= 2 else pos[0])
+            dy = step_path[-1][1] - (step_path[-2][1] if len(step_path) >= 2 else pos[1])
+            facing = "right" if dx > 0 else "left" if dx < 0 else "down" if dy > 0 else "up"
+            commands.append({"id": mid, "path": [list(p) for p in step_path], "facing": facing})
             bot_paths[mid] = [list(pos), *[list(p) for p in step_path]]
         else:
             reserved_ends.add(pos)
+            # Если стоим на месте — поворачиваемся к ближайшей неизвестной клетке или к выходу
+            best_dir: tuple[int, int] | None = None
+            for dx, dy in ORTHO_STEPS:
+                nxt = (pos[0] + dx, pos[1] + dy)
+                if nxt not in memory.cells and nxt not in memory.walls:
+                    best_dir = (dx, dy)
+                    break
+            if best_dir is not None:
+                dx, dy = best_dir
+                facing = "right" if dx > 0 else "left" if dx < 0 else "down" if dy > 0 else "up"
+                commands.append({"id": mid, "facing": facing})
 
     payload = {
         "roundId": state.get("roundId", ""),
