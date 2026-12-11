@@ -94,9 +94,17 @@ class Knowledge:
         self.exp_evacuated = 0
         self.exp_best_d = 10**9
         self.exp_best_turn = 0
+        self.exp_explore_turn = 0  # последний ход, когда разведка открыла новые клетки
         self.total_losses = 0
         self.total_evacuated = 0
         self.events: list[dict[str, Any]] = []  # события хода для лога (scouts_events)
+        # --- исследование лабиринта (выводится из карты, не сохраняется) ---
+        self.frontier: set[Vec2] = set()      # известный пол рядом с неизвестной клеткой
+        self.dead: set[Vec2] = set()          # тупики: залиты, выхода через них нет
+        self.visits: dict[Vec2, int] = {}     # сколько раз наши мыши стояли на клетке (за раунд)
+        self.bad_targets: dict[Vec2, int] = {}  # цели разведки, к которым не смогли подойти -> ход
+        self._dead_turn = -10**9
+        self._terrain_changed = True
         self._dirty = False
         self._last_save_turn = -1
         self.load()
@@ -156,7 +164,8 @@ class Knowledge:
         if size is not None and size[0] > 10:
             self.size = size[0]
 
-        self._merge_terrain(state)
+        before = (len(self.walls), len(self.floor), len(self.hatches), len(self.teleports), len(self.spawn_blocks))
+        new_cells = self._merge_terrain(state)
         mice = {str(m.get("id")): m for m in (state.get("mice") or ()) if m.get("id") and pt(m.get("position"))}
         self._process_moves(state, mice)
         self._track_expedition(mice)
@@ -164,9 +173,19 @@ class Knowledge:
             p = pt(m.get("position"))
             if p is not None and not self.is_trap(p):
                 self._mark_safe([p])
+            if p is not None:
+                self.visits[p] = self.visits.get(p, 0) + 1
             tr = self.trails.setdefault(mid, [])
             tr.append(p)
             del tr[:-16]
+        after = (len(self.walls), len(self.floor), len(self.hatches), len(self.teleports), len(self.spawn_blocks))
+        if after[1] - before[1] >= 3:
+            self.exp_explore_turn = self.turn
+        if after != before:
+            self._terrain_changed = True
+            self._refresh_frontier(new_cells | self._move_cells)
+        here = {p for p in (pt(m.get("position")) for m in mice.values()) if p is not None}
+        self.refresh_dead(sources=here, force=bool(here & self.dead))
         self._update_balls(state)
         self.prev_mice = {
             mid: {"pos": pt(m.get("position")), "hp": int(m.get("hp") or 0), "coins": mouse_coins(m)}
@@ -189,6 +208,8 @@ class Knowledge:
         self.exp_evacuated = 0
         self.total_losses = 0
         self.total_evacuated = 0
+        self.visits = {}
+        self.bad_targets = {}
 
     def _merge_terrain(self, state: dict[str, Any]) -> None:
         new_walls = {p for p in map(pt, state.get("walls") or ()) if p is not None}
@@ -205,6 +226,7 @@ class Knowledge:
                 self.safe -= new_walls
         self.walls |= new_walls
         self.floor |= new_floor
+        return new_walls | new_floor
 
     def _forget_map(self) -> None:
         self.walls.clear()
@@ -216,6 +238,9 @@ class Knowledge:
         self.spawn_blocks.clear()
         self.spawns.clear()
         self.conflicts = 0
+        self.frontier.clear()
+        self.dead.clear()
+        self.bad_targets.clear()
         self.events.append({"type": "map_reset"})
 
     def _mark_safe(self, cells: list[Vec2]) -> None:
@@ -230,6 +255,7 @@ class Knowledge:
             for ev in (state.get("trapEvents") or ())
             if isinstance(ev, dict) and str(ev.get("type", "ball")) == "ball"
         }
+        self._move_cells: set[Vec2] = set()
         for mv in state.get("moves") or ():
             if not isinstance(mv, dict):
                 continue
@@ -246,6 +272,7 @@ class Knowledge:
                 self._mark_safe(path[:steps])
                 if steps < len(path):
                     blk = path[steps]
+                    self._move_cells.add(blk)
                     if reason == "wall":
                         self.walls.add(blk)
                         self.floor.discard(blk)
@@ -269,6 +296,7 @@ class Knowledge:
                     continue
                 hatch = mpos if mpos is not None else path[max(0, steps - 1)]
                 self.hatches.add(hatch)
+                self._move_cells.add(hatch)
                 self.safe.discard(hatch)
                 self._dirty = True
                 idx = path.index(hatch) if hatch in path else steps
@@ -278,6 +306,7 @@ class Knowledge:
                 # Клетка телепорта — последняя пройденная клетка пути (steps её учитывает).
                 tp = path[steps - 1] if steps >= 1 else path[0]
                 self.teleports.add(tp)
+                self._move_cells.add(tp)
                 self.safe.discard(tp)
                 self._dirty = True
                 self._mark_safe(path[: max(0, steps - 1)])
@@ -329,6 +358,7 @@ class Knowledge:
                 self.exp_start_turn = self.turn - 10 * self.cfg.spawn_loot_turns
             self.exp_best_d = 10**9
             self.exp_best_turn = self.turn
+            self.exp_explore_turn = self.turn
             self.events.append({"type": "expedition", "n": self.expedition, "spawn": list(self.exp_spawn or ())})
         for m in mice.values():
             d = self.dist_to_center(pt(m.get("position")))
@@ -336,13 +366,91 @@ class Knowledge:
                 self.exp_best_d = d
                 self.exp_best_turn = self.turn
 
+    # ------------------------------------------------------------------ maze exploration
+    def is_known(self, c: Vec2) -> bool:
+        return c in self.floor or c in self.walls
+
+    def is_open(self, c: Vec2) -> bool:
+        """Известный пол, по которому можно ходить зонду (ловушки и чужие спавны — как стены)."""
+        return c in self.floor and not self.is_blocked(c) and not self.is_trap(c)
+
+    def unknown_neighbors(self, c: Vec2) -> int:
+        return sum(
+            1
+            for n in ((c[0] + dx, c[1] + dy) for dx, dy in STEPS)
+            if not self.is_known(n) and self.in_disc(n)
+        )
+
+    def _check_frontier(self, c: Vec2) -> None:
+        if self.is_open(c) and self.unknown_neighbors(c) > 0:
+            self.frontier.add(c)
+        else:
+            self.frontier.discard(c)
+
+    def _refresh_frontier(self, cells: set[Vec2] | None = None) -> None:
+        """Граница исследования: известный пол, у которого есть неизвестный сосед внутри круга карты."""
+        if cells is None:
+            self.frontier = set()
+            cells = self.floor
+            for c in cells:
+                self._check_frontier(c)
+            return
+        touched: set[Vec2] = set()
+        for c in cells:
+            touched.add(c)
+            touched.update((c[0] + dx, c[1] + dy) for dx, dy in STEPS)
+        for c in touched:
+            self._check_frontier(c)
+
+    def refresh_dead(self, sources: set[Vec2] | None = None, force: bool = False) -> None:
+        """Заливка тупиков: клетка с одним открытым соседом (неизвестное считается открытым)
+        — тупик; заливаем, пока такие есть. Выход и граница не заливаются никогда, поэтому
+        остаётся только то, что может вести к центру. Клетки с нашими мышами (sources) тоже
+        не заливаются: иначе коридор от мыши до границы считался бы отростком.
+        Пересчёт не чаще раза в dead_every ходов (или сразу, если мышь стоит в тупике)."""
+        keep = (sources or set()) | self.frontier
+        if not force and (not self._terrain_changed or self.turn - self._dead_turn < self.cfg.dead_every):
+            return
+        self._dead_turn = self.turn
+        self._terrain_changed = False
+
+        def passable(n: Vec2) -> bool:
+            if self.is_known(n):
+                return self.is_open(n)
+            return self.in_disc(n)  # неизвестная клетка может оказаться проходом
+
+        cand = [c for c in self.floor if self.is_open(c)]
+        deg: dict[Vec2, int] = {}
+        stack: list[Vec2] = []
+        for c in cand:
+            d = sum(1 for dx, dy in STEPS if passable((c[0] + dx, c[1] + dy)))
+            deg[c] = d
+            if d <= 1 and not self.is_exit_pad(c) and c not in keep:
+                stack.append(c)
+        dead: set[Vec2] = set()
+        while stack:
+            c = stack.pop()
+            if c in dead:
+                continue
+            dead.add(c)
+            for dx, dy in STEPS:
+                n = (c[0] + dx, c[1] + dy)
+                if n in deg and n not in dead:
+                    deg[n] -= 1
+                    if deg[n] <= 1 and not self.is_exit_pad(n) and n not in keep:
+                        stack.append(n)
+        self.dead = dead
+
     @property
     def expedition_turn(self) -> int:
         return self.turn - self.exp_start_turn
 
     @property
     def stalled(self) -> bool:
-        return self.turn - self.exp_best_turn >= self.cfg.stall_turns
+        """Застряли: давно не приближались к центру И давно не открывали новых клеток.
+        Исследование лабиринта часто уводит от центра — это не застревание."""
+        last = max(self.exp_best_turn, self.exp_explore_turn)
+        return self.turn - last >= self.cfg.stall_turns
 
     # ------------------------------------------------------------------ balls
     def _roll(self, pos: Vec2, d: Vec2, steps: int) -> tuple[list[Vec2], Vec2, Vec2]:
@@ -456,6 +564,8 @@ class Knowledge:
         self.rails = cells("rails")
         self.spawn_blocks = cells("spawn_blocks")
         self.spawns = [(int(s[0]), int(s[1])) for s in data.get("spawns") or ()]
+        self._refresh_frontier()
+        self._terrain_changed = True
         print(
             f"[scouts] loaded map memory: floor={len(self.floor)} safe={len(self.safe)} "
             f"hatches={len(self.hatches)} teleports={len(self.teleports)}",

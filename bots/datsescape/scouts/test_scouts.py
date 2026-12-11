@@ -179,6 +179,45 @@ class StrategyTests(unittest.TestCase):
             self.assertIn((5, 20), s2.k.hatches)
             self.assertIn((3, 20), s2.k.safe)
 
+    def test_dead_end_filled_and_frontier(self):
+        """Тупиковый отросток заливается, конец коридора у тумана — граница."""
+        s = ScoutsStrategy(cfg(probes_target=1))
+        # Коридор y=20 x=2..10, тупиковый отросток вниз (5,21)-(5,23) в стенах, дальше x>10 туман.
+        cells = [[x, 20] for x in range(2, 11)] + [[5, y] for y in range(21, 24)]
+        walls = [[x, 19] for x in range(1, 11)] + [[x, 21] for x in range(1, 11) if x != 5] + [[1, 20]]
+        walls += [[4, y] for y in range(21, 25)] + [[6, y] for y in range(21, 25)] + [[5, 24]]
+        st = {"roundId": "r1", "turnNo": 5, "size": [SIZE, SIZE], "cells": cells, "walls": walls,
+              "mice": [mouse("p", (2, 20))]}
+        s.plan(st, MapMemory())
+        self.assertTrue({(5, 21), (5, 22), (5, 23)} <= s.k.dead)
+        self.assertNotIn((9, 20), s.k.dead)
+        self.assertIn((10, 20), s.k.frontier)
+        self.assertNotIn((5, 23), s.k.frontier)
+
+    def test_explore_targets_frontier_toward_center(self):
+        s = ScoutsStrategy(cfg(probes_target=1, explore_mode=2))
+        cells = [[x, 20] for x in range(2, 11)]
+        walls = [[x, 19] for x in range(1, 11)] + [[x, 21] for x in range(1, 11)] + [[1, 20]]
+        st = {"roundId": "r1", "turnNo": 5, "size": [SIZE, SIZE], "cells": cells, "walls": walls,
+              "mice": [mouse("p", (2, 20))]}
+        payload, _ = s.plan(st, MapMemory())
+        self.assertEqual(s.explore["p"][0], (10, 20))
+        self.assertEqual(payload["mice"][0]["path"][-1], [7, 20])
+
+    def test_two_swarms_and_collector(self):
+        s = ScoutsStrategy(cfg())
+        mice = [mouse(f"m{i}", (2 + i, 20)) for i in range(5)]
+        s.plan(corridor_state(5, mice), MapMemory())
+        roles = list(s.roles.values())
+        self.assertEqual(roles.count(PROBE), 4)
+        self.assertEqual(roles.count(CARRIER), 1)
+        self.assertEqual(sorted(s.swarm.values()), [0, 0, 1, 1])
+        self.assertEqual(len(s.runners), 2)
+        # Фланги противоположные: клетка выше оси — «чужая» ровно для одного роя.
+        a, b = [mid for mid in s.runners]
+        probe_cell = (10, 5)
+        self.assertNotEqual(s._wrong_side(a)(probe_cell) > 0, s._wrong_side(b)(probe_cell) > 0)
+
     def test_log_fields_prefixed(self):
         s = ScoutsStrategy(cfg())
         s.plan(corridor_state(5, [mouse("a", (2, 20))]), MapMemory())

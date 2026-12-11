@@ -46,6 +46,11 @@ class ScoutsStrategy:
         self.roles: dict[str, str] = {}
         self.goals: dict[str, list[int]] = {}
         self.probe_cache: dict[str, tuple[list[Vec2], int]] = {}  # mid -> (путь, ход расчёта)
+        # Цель разведки зонда: mid -> [клетка границы, лучшая дистанция до неё, ход последнего приближения]
+        self.explore: dict[str, list[Any]] = {}
+        # Рои: mid -> номер роя (липкий); в рое первый — «бегун» (A* к выходу), остальные — «исследователи».
+        self.swarm: dict[str, int] = {}
+        self.axis: tuple[Vec2, int] | None = None  # (точка начала похода, номер похода)
 
     # ================================================================= entry
     def plan(self, state: dict[str, Any], memory: MapMemory) -> tuple[dict[str, Any], dict[str, list[list[int]]]]:
@@ -66,6 +71,10 @@ class ScoutsStrategy:
             for m in mice
         ]
         self.roles = assign_roles(infos, self.cfg, k.expedition_turn, k.exp_losses, self.roles, k.stalled)
+        self.positions_raw = {str(m["id"]): pt(m["position"]) for m in mice}
+        alive = {i.id for i in infos}
+        self.explore = {mid: t for mid, t in self.explore.items() if mid in alive}
+        self._assign_swarms(infos)
         memory.mouse_roles = dict(self.roles)
         self.goals = {}
 
@@ -120,6 +129,51 @@ class ScoutsStrategy:
             commands.append(cmd)
         return self._payload(state, commands), bot_paths
 
+    # ================================================================= swarms
+    def _assign_swarms(self, infos: list[MouseInfo]) -> None:
+        k, cfg = self.k, self.cfg
+        if self.axis is None or self.axis[1] != k.expedition:
+            pts = [self.positions_raw[i.id] for i in infos if i.id in self.positions_raw]
+            origin = k.exp_spawn
+            if origin is None and pts:
+                origin = (sum(p[0] for p in pts) // len(pts), sum(p[1] for p in pts) // len(pts))
+            self.axis = (origin or k.center, k.expedition)
+        probes = [i.id for i in infos if self.roles.get(i.id) == PROBE]
+        n = max(1, cfg.swarms)
+        self.swarm = {mid: s for mid, s in self.swarm.items() if mid in probes}
+        for mid in sorted(probes):
+            if mid not in self.swarm:
+                sizes = [sum(1 for v in self.swarm.values() if v == s) for s in range(n)]
+                self.swarm[mid] = sizes.index(min(sizes))
+        # Бегун роя — первый по id (стабильно), остальные — исследователи.
+        self.runners: set[str] = set()
+        for s in range(n):
+            members = sorted(mid for mid, v in self.swarm.items() if v == s)
+            if members:
+                self.runners.add(members[0])
+        self.active_swarms = len(set(self.swarm.values()))
+
+    def _wrong_side(self, mid: str) -> Callable[[Vec2], float]:
+        """Насколько клетка заходит на чужой фланг (клеток за пределами swarm_margin).
+        Фланги — стороны от линии «начало похода -> центр»: рой 0 слева, рой 1 справа."""
+        s = self.swarm.get(mid)
+        if s is None or self.active_swarms < 2 or self.axis is None or s > 1:
+            return lambda c: 0.0
+        (ox, oy), _ = self.axis
+        cx, cy = self.k.center
+        vx, vy = cx - ox, cy - oy
+        norm = max(1.0, (vx * vx + vy * vy) ** 0.5)
+        sign = 1.0 if s == 0 else -1.0
+        margin = self.cfg.swarm_margin
+
+        ax, ay = -sign * vx / norm, -sign * vy / norm
+
+        def wrong(c: Vec2) -> float:
+            v = ax * (c[1] - oy) - ay * (c[0] - ox) - margin
+            return v if v > 0.0 else 0.0
+
+        return wrong
+
     def log_fields(self) -> dict[str, Any]:
         """Опциональные поля для JSONL (префикс scouts_), визуализатор может их игнорировать."""
         k = self.k
@@ -135,6 +189,10 @@ class ScoutsStrategy:
                 "stalled": k.stalled,
             },
             "scouts_safe_count": len(k.safe),
+            "scouts_frontier_count": len(k.frontier),
+            "scouts_dead_count": len(k.dead),
+            "scouts_explore": {mid: list(t[0]) for mid, t in self.explore.items()},
+            "scouts_swarms": {mid: (s, "runner" if mid in getattr(self, "runners", ()) else "explorer") for mid, s in self.swarm.items()},
             "scouts_hatches": [list(c) for c in sorted(k.hatches)],
             "scouts_teleports": [list(c) for c in sorted(k.teleports)],
             "scouts_events": list(k.events),
@@ -189,10 +247,26 @@ class ScoutsStrategy:
             if cmd is not None:
                 return cmd
 
+        mode = self.cfg.explore_mode
+        explorer = mid in self.swarm and mid not in self.runners
+        if mode >= 2 or explorer:
+            cmd = self._explore(m)
+            if cmd is not None:
+                return cmd
+
+        # Оптимистичный A* к выходу сквозь туман: тупики и исхоженные клетки в нём дорогие,
+        # поэтому после отката из тупика зонд не лезет в него снова.
         cost = self._probe_cost(mid)
         path = self._cached_probe_path(mid, pos, cost)
         if path is None:
             res = search(pos, cost, target=k.center, max_expansions=self.probe_budget, weight=1.5)
+            if k.center not in res.dist and mode >= 1:
+                # До выхода поиск не дотянулся: вместо «клетки, ближайшей к центру по прямой»
+                # (это и есть ловушка-карман, где зонд топчется) — исследуем лучшую ветку.
+                cmd = self._explore(m)
+                if cmd is not None:
+                    self.probe_cache.pop(mid, None)
+                    return cmd
             goal = k.center if k.center in res.dist else res.best
             path = res.path_to(goal)
             self.probe_cache[mid] = (path, k.turn)
@@ -200,6 +274,114 @@ class ScoutsStrategy:
             self.goals[mid] = list(path[-1])
         self.probe_cells.update(path)
         return self._follow(m, path, forbid_end=self._probe_forbid)
+
+    # ================================================================= maze exploration
+    def _explore(self, m: dict[str, Any]) -> dict[str, Any] | None:
+        """Разведка как исследование лабиринта, а не прямой A* сквозь туман.
+
+        - Цель — клетка границы (известный пол рядом с неизвестным). Пройденное известно целиком
+          (мышь видит 4 соседей), поэтому в уже исхоженные места зонд не возвращается.
+        - Оценка цели = путь до неё по известному полу + вес * манхэттен до выхода − «сколько
+          неизвестного рядом». При весе 1 это оптимистичная длина всего маршрута до выхода:
+          зонд идёт в ветку, которая скорее всего ведёт к выходу, а упёршись в тупик,
+          откатывается к следующей лучшей развилке (её стоимость уже учитывает дорогу назад).
+        - Тупики (заливка в Knowledge.dead) целями не бывают и дороги через них дорогие.
+        - Цель удерживается, пока новая не лучше на switch_margin: без метаний туда-сюда.
+        - Цели других зондов штрафуются: зонды расходятся по разным ветвям.
+        - Не приблизились к цели за target_patience ходов — цель в бан.
+        """
+        k, cfg = self.k, self.cfg
+        mid = str(m["id"])
+        pos = self.positions[mid]
+        res = search(
+            pos,
+            self._probe_cost(mid, known_only=True),
+            max_expansions=min(self.probe_budget, cfg.explore_expansions),
+        )
+
+        cur = self.explore.get(mid)
+        if cur is not None:
+            tgt, best_d, improved = cur
+            d_now = res.dist.get(tgt)
+            if tgt not in k.frontier or tgt in k.dead or d_now is None:
+                cur = None
+            elif d_now < best_d:
+                cur[1], cur[2] = d_now, k.turn
+            elif k.turn - improved >= cfg.target_patience:
+                k.bad_targets[tgt] = k.turn + cfg.bad_target_ttl
+                cur = None
+        if cur is None:
+            self.explore.pop(mid, None)
+
+        w = (cfg.stalled_goal_weight_pct if k.stalled else cfg.goal_weight_pct) / 100.0
+        speed = max(1, int(m.get("speed") or 5))
+        others = [t[0] for i, t in self.explore.items() if i != mid]
+        bad = k.bad_targets
+        wrong = self._wrong_side(mid)
+        side_k = cfg.swarm_score_pct / 100.0
+        best: tuple[float, Vec2] | None = None
+        cur_score: float | None = None
+        for c, d in res.dist.items():
+            if c not in k.frontier or c in k.dead or c in self.sweep_hard:
+                continue
+            if bad.get(c, -1) > k.turn:
+                continue
+            # Путь считаем в ходах: 1 шаг и 5 шагов стоят одинаково один ход, поэтому
+            # предпочтительна граница, до которой дойдём на полной скорости (не ползём по клетке).
+            turns_d = -(-max(d, 1.0) // speed) * speed
+            score = turns_d + 0.1 * d + w * k.dist_to_center(c) - 1.5 * k.unknown_neighbors(c)
+            score += side_k * wrong(c)
+            if any(manhattan(c, o) <= cfg.crowd_radius for o in others):
+                score += cfg.crowd_penalty
+            if cur is not None and c == cur[0]:
+                cur_score = score
+            if best is None or score < best[0]:
+                best = (score, c)
+        if best is None:
+            return None
+        if cur is not None and cur_score is not None and cur_score <= best[0] + cfg.switch_margin:
+            target = cur[0]
+        else:
+            target = best[1]
+            self.explore[mid] = [target, res.dist[target], k.turn]
+
+        path = res.path_to(target)
+        if len(path) < speed:
+            path = path + self._into_fog(path[-1] if path else pos, speed - len(path), {pos, *path})
+        if not path:
+            return None
+        self.goals[mid] = list(target)
+        self.probe_cells.update(path)
+        return self._follow(m, path, forbid_end=self._probe_forbid)
+
+    def _into_fog(self, start: Vec2, steps: int, used: set[Vec2]) -> list[Vec2]:
+        """Продолжение пути за границу: шагаем в неизвестное, ближе к центру.
+        Стена прервёт ход (reason=wall) — Knowledge её запомнит, это тоже разведка."""
+        k = self.k
+        out: list[Vec2] = []
+        cur = start
+        for _ in range(steps):
+            opts = []
+            for dx, dy in STEPS:
+                n = (cur[0] + dx, cur[1] + dy)
+                if n in used or n in self.sweep_hard or not k.in_disc(n):
+                    continue
+                if k.is_known(n):
+                    if not k.is_open(n) or n in k.dead:
+                        continue
+                    rank = 1 if n in k.frontier else 2
+                else:
+                    rank = 0
+                opts.append((rank, k.dist_to_center(n), n))
+            if not opts:
+                break
+            opts.sort()
+            if opts[0][0] == 2:
+                break  # дальше только исследованное — не уходим с границы
+            cur = opts[0][2]
+            out.append(cur)
+            used.add(cur)
+        return out
 
     def _cached_probe_path(self, mid: str, pos: Vec2, cost) -> list[Vec2] | None:
         """Остаток прошлого пути зонда, если он свежий и всё ещё проходим."""
@@ -288,9 +470,12 @@ class ScoutsStrategy:
             cost += 3.0
         return cost
 
-    def _probe_cost(self, mid: str) -> Callable[[Vec2], Optional[float]]:
+    def _probe_cost(self, mid: str, known_only: bool = False) -> Callable[[Vec2], Optional[float]]:
         k = self.k
         trail = set(self.k.trails.get(mid, ())) if k.stalled else set()
+        dead, visits = k.dead, k.visits
+        wrong = self._wrong_side(mid)
+        side_k = self.cfg.swarm_cost_pct / 100.0
         walls, spawn_blocks, hatches, teleports = k.walls, k.spawn_blocks, k.hatches, k.teleports
         safe, floor, rails, in_disc = k.safe, k.floor, k.rails, k.in_disc
         hard, soft, probe_cells = self.sweep_hard, self.sweep_soft, self.probe_cells
@@ -309,7 +494,7 @@ class ScoutsStrategy:
                 # Монеты по пути проверяем проходом насквозь — потом их заберёт носильщик.
                 base = 0.9 if c in coin_cells else 1.3
             else:
-                if not in_disc(c):
+                if known_only or not in_disc(c):
                     return None
                 base = 1.6  # туман
             if c in soft:
@@ -320,6 +505,15 @@ class ScoutsStrategy:
                 base += 1.5  # разводим зонды по разным коридорам
             if c in trail:
                 base += 2.0
+            if c in dead:
+                base += 4.0 if known_only else 20.0  # из тупика выйти можно, заходить — нет
+            v = visits.get(c)
+            if v:
+                base += 0.3 * min(v, 5)  # исхоженное чуть дороже: свежие проходы в приоритете
+            if side_k:
+                w_ = wrong(c)
+                if w_:
+                    base += side_k * min(w_, 20.0)  # чужой фланг — дорого: рои расходятся
             return base
 
         return cost
