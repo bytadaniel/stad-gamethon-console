@@ -51,6 +51,7 @@ class ScoutsStrategy:
         # Рои: mid -> номер роя (липкий); в рое первый — «бегун» (A* к выходу), остальные — «исследователи».
         self.swarm: dict[str, int] = {}
         self.axis: tuple[Vec2, int] | None = None  # (точка начала похода, номер похода)
+        self.enemy_mem: dict[str, tuple[dict[str, Any], int]] = {}  # id -> (последний снимок, ход)
 
     # ================================================================= entry
     def plan(self, state: dict[str, Any], memory: MapMemory) -> tuple[dict[str, Any], dict[str, list[list[int]]]]:
@@ -71,6 +72,12 @@ class ScoutsStrategy:
             for m in mice
         ]
         self.roles = assign_roles(infos, self.cfg, k.expedition_turn, k.exp_losses, self.roles, k.stalled)
+        # Роли «после фазы лута»: мышь, которой у спавна нечего взять, сразу работает по ним, а не стоит.
+        self.post_roles = (
+            assign_roles(infos, self.cfg, self.cfg.spawn_loot_turns, k.exp_losses, self.roles, k.stalled)
+            if k.expedition_turn < self.cfg.spawn_loot_turns
+            else self.roles
+        )
         self.positions_raw = {str(m["id"]): pt(m["position"]) for m in mice}
         alive = {i.id for i in infos}
         self.explore = {mid: t for mid, t in self.explore.items() if mid in alive}
@@ -83,9 +90,11 @@ class ScoutsStrategy:
         self.sweep_soft: set[Vec2] = set()
         for sweep, active in k.ball_sweeps():
             (self.sweep_hard if active else self.sweep_soft).update(sweep)
-        self.enemy_threat = self._enemy_threat(state)
         self.memory = memory
+        self.enemies = self._update_enemies(state)
+        self.enemy_threat = self._enemy_threat()
         self.positions = {str(m["id"]): pt(m["position"]) for m in mice}
+        self.mice_by_id = {str(m["id"]): m for m in mice}
         self.reserved_ends: set[Vec2] = set()
         self.claimed: set[Vec2] = set()
         self.probe_cells: set[Vec2] = set()
@@ -101,11 +110,14 @@ class ScoutsStrategy:
         bot_paths: dict[str, list[list[int]]] = {}
 
         if self._should_recall(infos):
-            for i in infos:
-                commands.append({"id": i.id, "recall": True})
-                self.roles[i.id] = "RECALL"
+            # recall — поле верхнего уровня; у мыши сервер его отвергает (живой test-12 основного бота).
+            for m in mice:
+                commands.append({"id": str(m["id"]), "facing": str(m.get("facing") or "up")})
+                self.roles[str(m["id"])] = "RECALL"
             memory.mouse_roles = dict(self.roles)
-            return self._payload(state, commands), bot_paths
+            payload = self._payload(state, commands)
+            payload["recall"] = True
+            return payload, bot_paths
 
         order = {RETREAT: 0, CARRIER: 1, SPAWN_LOOT: 2, PROBE: 3}
         mice.sort(key=lambda m: (order.get(self.roles.get(str(m["id"]), CARRIER), 9), -mouse_coins(m)))
@@ -190,6 +202,8 @@ class ScoutsStrategy:
             },
             "scouts_safe_count": len(k.safe),
             "scouts_frontier_count": len(k.frontier),
+            "scouts_threat_count": len(getattr(self, "enemy_threat", ())),
+            "scouts_dashes": getattr(self, "events_dash", 0),
             "scouts_dead_count": len(k.dead),
             "scouts_explore": {mid: list(t[0]) for mid, t in self.explore.items()},
             "scouts_swarms": {mid: (s, "runner" if mid in getattr(self, "runners", ()) else "explorer") for mid, s in self.swarm.items()},
@@ -212,6 +226,10 @@ class ScoutsStrategy:
         if hp <= self.cfg.low_hp and cheese > 0 and not in_danger and role != SPAWN_LOOT:
             n = 2 if (hp <= 25 and cheese >= 2) else 1
             return {"id": str(m["id"]), "heal": n}
+        if self.cfg.dash_attack:
+            cmd = self._dash(m)
+            if cmd is not None:
+                return cmd
         if role == SPAWN_LOOT:
             return self._spawn_loot(m)
         if role == PROBE:
@@ -225,7 +243,11 @@ class ScoutsStrategy:
         cmd = self._go_loot(m, res, max_dist=14, coins_ok=True)
         if cmd is not None:
             return cmd
-        return self._advance(m, self._safe_search(m))
+        # Взять нечего — не стоим до конца фазы, сразу работаем по будущей роли.
+        mid = str(m["id"])
+        if self.post_roles.get(mid) == PROBE:
+            return self._probe(m)
+        return self._carrier(m)
 
     def _probe(self, m: dict[str, Any]) -> dict[str, Any] | None:
         k = self.k
@@ -421,7 +443,11 @@ class ScoutsStrategy:
         if exit_cell:  # лута больше нет, маршрут есть — уходим с тем, что есть
             self.goals[mid] = list(exit_cell)
             return self._follow(m, res.path_to(exit_cell))
-        return self._advance(m, res)
+        cmd = self._advance(m, res)
+        if cmd is None and coins == 0:
+            # Безопасный слой кончился, а терять нечего — не ждём зондов, разведываем сами.
+            cmd = self._explore(m)
+        return cmd
 
     RETREAT_STUCK_RELEASE = 3  # ходов на месте, после которых RETREAT идёт как зонд (через туман)
 
@@ -468,12 +494,18 @@ class ScoutsStrategy:
             cost += 6.0
         if c in k.rails:
             cost += 3.0
+        t = self.enemy_threat.get(c)
+        if t:
+            cost += 2.0 * self.cfg.enemy_cost * (0.5 + t / 10.0)
         return cost
 
     def _probe_cost(self, mid: str, known_only: bool = False) -> Callable[[Vec2], Optional[float]]:
         k = self.k
         trail = set(self.k.trails.get(mid, ())) if k.stalled else set()
         dead, visits = k.dead, k.visits
+        threat, enemy_k = self.enemy_threat, float(self.cfg.enemy_cost)
+        hp = int((self.mice_by_id.get(mid) or {}).get("hp") or 100)
+        fragile = float(self.cfg.fragile_cost) if hp <= self.cfg.fragile_hp else 0.0
         wrong = self._wrong_side(mid)
         side_k = self.cfg.swarm_cost_pct / 100.0
         walls, spawn_blocks, hatches, teleports = k.walls, k.spawn_blocks, k.hatches, k.teleports
@@ -492,11 +524,14 @@ class ScoutsStrategy:
                 base = 1.0
             elif c in floor:
                 # Монеты по пути проверяем проходом насквозь — потом их заберёт носильщик.
-                base = 0.9 if c in coin_cells else 1.3
+                base = (0.9 if c in coin_cells else 1.3) + fragile
             else:
                 if known_only or not in_disc(c):
                     return None
-                base = 1.6  # туман
+                base = 1.6 + fragile  # туман
+            t = threat.get(c)
+            if t:
+                base += enemy_k * (0.5 + t / 10.0)  # глубже в зоне рывка — дороже: тянет наружу
             if c in soft:
                 base += 6.0
             if c in rails:
@@ -611,37 +646,51 @@ class ScoutsStrategy:
         speed = max(1, int(m.get("speed") or 5))
         coins = mouse_coins(m)
         prefix = path[:speed]
+        pos = self.positions.get(mid)
+        here_threat = pos in self.enemy_threat
+        # Первый проход: не заканчиваем ход в зоне рывка врага. Второй — можно (с монетами — нет),
+        # если и так стоим под ударом: лучше сдвинуться, чем стоять.
+        threat = self.enemy_threat
+        fallback: tuple[tuple[int, int], int] | None = None
         for n in range(len(prefix), 0, -1):
             end = prefix[n - 1]
-            if end in self.reserved_ends:
-                continue
-            if end in self.sweep_hard:
+            if end in self.reserved_ends or end in self.sweep_hard:
                 continue
             if forbid_end is not None and forbid_end(end):
                 continue
-            if coins > 0 and end in self.enemy_threat and n > 1:
-                continue
-            return {"id": mid, "path": [list(c) for c in prefix[:n]]}
-        return None
+            t = threat.get(end, 0)
+            if not t:
+                return {"id": mid, "path": [list(c) for c in prefix[:n]]}
+            if coins > 0 and not here_threat:
+                continue  # с монетами в зону рывка добровольно не входим
+            key = (t, -n)  # из зоны не выйти — встаём там, где враг дотянется с наименьшим запасом
+            if fallback is None or key < fallback[0]:
+                fallback = (key, n)
+        if fallback is None:
+            return None
+        if here_threat and fallback[0][0] > threat.get(pos, 0):
+            return None  # все концы глубже в зоне, чем текущая клетка — _idle отступит на соседнюю
+        return {"id": mid, "path": [list(c) for c in prefix[: fallback[1]]]}
 
     def _idle(self, m: dict[str, Any]) -> dict[str, Any]:
         """Нет хода: уходим с линии шара, иначе поворачиваемся к центру/туману (обзор)."""
         k = self.k
         mid = str(m["id"])
         pos = self.positions[mid]
-        if pos in self.sweep_hard:
-            # Уходим с линии шара. Сначала на проверенную клетку; непроверенная
+        if pos in self.sweep_hard or pos in self.enemy_threat:
+            # Уходим с линии шара / из зоны рывка врага. Сначала на проверенную клетку; непроверенная
             # (возможный люк, 50 HP) лучше верного попадания шара (75 HP).
             options = [
                 n
                 for n in ((pos[0] + dx, pos[1] + dy) for dx, dy in STEPS)
                 if n not in self.sweep_hard
+                and self.enemy_threat.get(n, 0) <= self.enemy_threat.get(pos, 0)
                 and not k.is_blocked(n)
                 and not k.is_trap(n)
                 and n in k.floor
                 and n not in self.reserved_ends
             ]
-            options.sort(key=lambda n: not k.is_safe(n))
+            options.sort(key=lambda n: (self.enemy_threat.get(n, 0), not k.is_safe(n)))
             if options:
                 return {"id": mid, "path": [list(options[0])]}
         face = str(m.get("facing", ""))
@@ -660,22 +709,116 @@ class ScoutsStrategy:
             want = cycle[(cycle.index(face) + 1) % 4] if face in cycle else "up"
         return {"id": mid, "facing": want}
 
-    def _enemy_threat(self, state: dict[str, Any]) -> set[Vec2]:
-        """Клетки, куда враг с готовым рывком может ударить (по линии взгляда, до 9 клеток)."""
-        out: set[Vec2] = set()
+    # ================================================================= enemies
+    def _update_enemies(self, state: dict[str, Any]) -> list[tuple[dict[str, Any], int]]:
+        """Видимые враги + «призраки» ушедших из вида (до enemy_ghost_turns ходов). -> [(враг, возраст)]"""
+        turn = self.k.turn
         for en in state.get("enemy") or ():
-            if not isinstance(en, dict) or int(en.get("dashCooldown") or 0) > 1:
+            if isinstance(en, dict) and en.get("id") and pt(en.get("position")) is not None:
+                self.enemy_mem[str(en["id"])] = (en, turn)
+        out = []
+        for eid, (en, seen) in list(self.enemy_mem.items()):
+            age = turn - seen
+            if age > self.cfg.enemy_ghost_turns or int(en.get("hp") or 0) <= 0:
+                del self.enemy_mem[eid]
+                continue
+            out.append((en, age))
+        return out
+
+    def _enemy_threat(self) -> dict[Vec2, int]:
+        """Клетки, куда враг может ударить рывком на этом ходу: путь (не прямая!) длиной
+        до 8 + (speed-5) + 1 от врага с готовым рывком. Призраку добавляем его ходы вслепую."""
+        k = self.k
+        out: dict[Vec2, int] = {}  # клетка -> «глубина» в зоне (сколько клеток рывка остаётся в запасе)
+        for en, age in self.enemies:
+            if int(en.get("dashCooldown") or 0) - age > 1:
                 continue
             ep = pt(en.get("position"))
-            d = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}.get(str(en.get("facing", "")))
-            if ep is None or d is None:
-                continue
-            for s in range(1, 10):
-                c = (ep[0] + d[0] * s, ep[1] + d[1] * s)
-                if c in self.k.walls:
-                    break
-                out.add(c)
+            speed = int(en.get("speed") or 5)
+            reach = 8 + (speed - 5) + 1 + speed * age
+            frontier = [ep]
+            seen = {ep}
+            out[ep] = max(out.get(ep, 0), reach + 1)
+            for step in range(1, reach + 1):
+                nxt = []
+                for c in frontier:
+                    for dx, dy in STEPS:
+                        n = (c[0] + dx, c[1] + dy)
+                        if n in seen or k.is_blocked(n):
+                            continue
+                        seen.add(n)
+                        nxt.append(n)
+                        depth = reach + 1 - step
+                        if out.get(n, 0) < depth:
+                            out[n] = depth
+                frontier = nxt
         return out
+
+    def _dash(self, m: dict[str, Any]) -> dict[str, Any] | None:
+        """Бьём первыми, если враг подставился: удар убивает, или в спину (50) пока мы целы и пусты.
+        Рывок идёт по пути, последний шаг — по нашему взгляду (голова при рывке не поворачивается)."""
+        if int(m.get("dashCooldown") or 0) > 0:
+            return None
+        face = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}.get(str(m.get("facing", "")))
+        if face is None:
+            return None
+        k = self.k
+        mid = str(m["id"])
+        pos = self.positions[mid]
+        hp = int(m.get("hp") or 0)
+        coins = mouse_coins(m)
+        dash_range = 8 + (int(m.get("speed") or 5) - 5)
+        others = {p for i, p in self.positions.items() if i != mid}
+        best = None
+        for en, age in self.enemies:
+            if age > 0 or int(en.get("immunityTurns") or 0) > 0 or not en.get("id"):
+                continue
+            ep = pt(en.get("position"))
+            if ep is None or manhattan(pos, ep) > dash_range + 1:
+                continue
+            stop = (ep[0] - face[0], ep[1] - face[1])
+            if not k.is_open(stop) and stop != pos or stop in self.reserved_ends or stop in others:
+                continue
+            if stop in self.sweep_hard or k.is_trap(stop):
+                continue
+            dmg = self._dash_damage(en, stop)
+            en_hp = int(en.get("hp") or 100)
+            kill = dmg >= en_hp and hp > 20
+            # В спину (50) — только почти целыми и когда враг не успеет ответить рывком.
+            backstab = dmg >= 50 and hp >= 85 and coins == 0 and int(en.get("dashCooldown") or 0) > 1
+            if not (kill or backstab):
+                continue
+            if stop == pos:
+                path = [ep]
+            else:
+                res = search(pos, lambda c: 1.0 if (k.is_open(c) and c not in others) else None,
+                             target=stop, max_dist=dash_range, max_expansions=600)
+                if stop not in res.dist:
+                    continue
+                path = res.path_to(stop) + [ep]
+            if len(path) > dash_range + 1:
+                continue
+            key = (not kill, -int((en.get("pocket") or {}).get("coins", 0) or 0), len(path))
+            if best is None or key < best[0]:
+                best = (key, str(en["id"]), path)
+        if best is None:
+            return None
+        _, eid, path = best
+        self.goals[mid] = list(path[-1])
+        self.events_dash = getattr(self, "events_dash", 0) + 1
+        return {"id": mid, "target": eid, "path": [list(c) for c in path]}
+
+    @staticmethod
+    def _dash_damage(en: dict[str, Any], stop: Vec2) -> int:
+        eq = en.get("equipment") or {}
+        if isinstance(eq, dict) and int(eq.get("armor", 0) or 0) > 0:
+            return 0
+        ep = pt(en.get("position")) or stop
+        ef = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}.get(str(en.get("facing", "")))
+        if ef is None:
+            return 20
+        dot = (ep[0] - stop[0]) * ef[0] + (ep[1] - stop[1]) * ef[1]
+        return 50 if dot > 0 else (20 if dot < 0 else 30)
 
     def _should_recall(self, infos: list[MouseInfo]) -> bool:
         k = self.k

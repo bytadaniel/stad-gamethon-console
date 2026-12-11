@@ -218,6 +218,30 @@ class StrategyTests(unittest.TestCase):
         probe_cell = (10, 5)
         self.assertNotEqual(s._wrong_side(a)(probe_cell) > 0, s._wrong_side(b)(probe_cell) > 0)
 
+    def test_dash_kills_weak_enemy(self):
+        s = ScoutsStrategy(cfg(probes_target=1))
+        enemy = {"id": "e1", "position": [8, 20], "facing": "right", "hp": 50, "speed": 5,
+                 "dashCooldown": 3, "immunityTurns": 0, "equipment": {}, "pocket": {"coins": 1}}
+        payload, _ = s.plan(corridor_state(5, [mouse("p", (3, 20), facing="right")], extra={"enemy": [enemy]}), MapMemory())
+        cmd = payload["mice"][0]
+        self.assertEqual(cmd.get("target"), "e1")
+        self.assertEqual(cmd["path"][-1], [8, 20])
+
+    def test_avoid_ending_in_enemy_dash_zone(self):
+        s = ScoutsStrategy(cfg(probes_target=1, dash_attack=0))
+        enemy = {"id": "e1", "position": [17, 20], "facing": "left", "hp": 100, "speed": 5,
+                 "dashCooldown": 0, "immunityTurns": 0, "equipment": {}, "pocket": {}}
+        payload, _ = s.plan(corridor_state(5, [mouse("p", (2, 20))], extra={"enemy": [enemy]}), MapMemory())
+        self.assertIn((8, 20), s.enemy_threat)
+        end = tuple(payload["mice"][0].get("path", [[2, 20]])[-1])
+        self.assertNotIn(end, s.enemy_threat)
+
+    def test_spawn_phase_no_loot_does_not_stand(self):
+        s = ScoutsStrategy(cfg(spawn_loot_turns=8, probes_target=1))
+        payload, _ = s.plan(corridor_state(1, [mouse("p", (2, 20))]), MapMemory())
+        self.assertEqual(s.roles["p"], SPAWN_LOOT)
+        self.assertIn("path", payload["mice"][0])
+
     def test_log_fields_prefixed(self):
         s = ScoutsStrategy(cfg())
         s.plan(corridor_state(5, [mouse("a", (2, 20))]), MapMemory())
