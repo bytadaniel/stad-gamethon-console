@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import config as bot_config
+import warmstart
 from planner import MapMemory, plan_moves_with_paths
 
 
@@ -131,6 +132,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--output", default=os.environ.get("BOT_OUTPUT", "logs/datsescape/datsescape_bot.jsonl"))
     p.add_argument("--max-rps", type=float, default=2.5)
     p.add_argument("--once", action="store_true")
+    p.add_argument("--no-warm-start", action="store_true", help="не восстанавливать память из логов раунда")
     p.add_argument(
         "--flags",
         default=os.environ.get("DATS_FLAGS", ""),
@@ -192,6 +194,15 @@ def run_bot(args: argparse.Namespace) -> None:
             if round_id and round_id != last_round_id:
                 last_round_id = round_id
                 last_acted_turn = None
+                # Тёплый старт: если раунд уже идёт, восстанавливаем память из записанных кадров
+                if isinstance(turn_no, int) and turn_no > 1 and not args.no_warm_start:
+                    t_ws = time.monotonic()
+                    n_ws = warmstart.warm_start(memory, out_path.parent.parent, round_id, before_turn=turn_no)
+                    print(
+                        f"[DatsEscape Bot] warm start: {n_ws} frames, cells={len(memory.cells)} "
+                        f"safe={len(memory.verified_safe)} in {(time.monotonic() - t_ws) * 1000:.0f}ms",
+                        flush=True,
+                    )
                 round_name = resolve_active_round_name(client, limiter)
                 safe_name = _safe_filename(round_name or round_id)
                 if safe_name:

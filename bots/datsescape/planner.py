@@ -430,7 +430,8 @@ class MapMemory:
         if safe_candidates:
             best_c = min(safe_candidates, key=lambda c: manhattan(c, self.exit_pos))
             if self.best_progress_cell is None or manhattan(best_c, self.exit_pos) <= manhattan(self.best_progress_cell, self.exit_pos):
-                if best_c != self.best_progress_cell or turn_no % 5 == 0:
+                # warm_replay: при тёплом старте хребет пересчитываем один раз в конце, а не на каждом кадре
+                if (best_c != self.best_progress_cell or turn_no % 5 == 0) and not getattr(self, "warm_replay", False):
                     self.best_progress_cell = best_c
                     anchor_start = self.spawn_origin
                     if anchor_start is None and cur_mouse_pos_by_id:
