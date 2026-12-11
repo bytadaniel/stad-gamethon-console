@@ -1001,6 +1001,8 @@ def plan_moves_with_paths(
             p for p, trig in memory.known_traps.items() if turn_no < trig + 5
         }
     memory.safe_layer_override = traps.safe_cells(memory) if flags.trap_layer else None
+    # C: не заканчивать ход на неактивной известной ловушке (реактивируется под мышью)
+    trap_no_stop: set[Vec2] = set(inactive_traps) if trap_state is not None else set()
     hard_avoid = active_pits | active_teleports | hard_balls
 
     # Враги по каждой видящей мыши + зоны угрозы боеспособных врагов
@@ -1167,6 +1169,7 @@ def plan_moves_with_paths(
                     stop_cell in memory.walls
                     or stop_cell in mouse_hard_avoid
                     or stop_cell in reserved_ends
+                    or stop_cell in trap_no_stop  # C:
                     or stop_cell in enemy_positions
                     or (column_plan is not None and any(p == stop_cell for o, p in all_positions.items() if o != mid))  # D:
                     or manhattan(pos, stop_cell) > dash_range
@@ -1413,7 +1416,7 @@ def plan_moves_with_paths(
                     break
 
         other_waiting = {p for oid, p in all_positions.items() if oid != mid}
-        blocked_stops = reserved_ends | other_waiting | stationary_cells | enemy_positions | hard_balls | ball_no_stop
+        blocked_stops = reserved_ends | other_waiting | stationary_cells | enemy_positions | hard_balls | ball_no_stop | trap_no_stop  # C: trap_no_stop
 
         # Гарантируем подбор полезного лута вдоль маршрута (остановка на клетке лута)
         if not stopped_on_exit:
