@@ -11,7 +11,17 @@ if str(BOT_DIR) not in sys.path:
 
 from planner import MapMemory  # noqa: E402
 from scouts import ScoutsConfig, ScoutsStrategy  # noqa: E402
-from scouts.roles import CARRIER, PROBE, RETREAT, SPAWN_LOOT, MouseInfo, assign_roles  # noqa: E402
+from scouts.roles import (  # noqa: E402
+    CARRIER,
+    PROBE,
+    RETREAT,
+    RUSH_FOLLOWER,
+    RUSH_LEADER,
+    RUSH_SOLO,
+    SPAWN_LOOT,
+    MouseInfo,
+    assign_roles,
+)
 
 SIZE = 41  # центр (20, 20)
 
@@ -46,7 +56,8 @@ def corridor_state(turn, mice, coins=(), extra=None):
 
 
 def cfg(**kw):
-    c = ScoutsConfig(persist=0, spawn_loot_turns=0, spawn_safe_radius=1)
+    # rush=0: старые тесты проверяют фазу ролей (фаза 2) как есть; рывок — в RushTests.
+    c = ScoutsConfig(persist=0, spawn_loot_turns=0, spawn_safe_radius=1, rush=0)
     for k, v in kw.items():
         setattr(c, k, v)
     return c
@@ -246,6 +257,106 @@ class StrategyTests(unittest.TestCase):
         s = ScoutsStrategy(cfg())
         s.plan(corridor_state(5, [mouse("a", (2, 20))]), MapMemory())
         self.assertTrue(all(k.startswith("scouts_") for k in s.log_fields()))
+
+
+def rcfg(**kw):
+    return cfg(rush=1, **kw)
+
+
+def gap_state(turn, mice, known_to=12):
+    """Коридор y=20 известен только до x=known_to, дальше до центра туман: маршрута нет."""
+    cells = [[x, 20] for x in range(2, known_to + 1)]
+    walls = [[x, 19] for x in range(2, known_to + 1)] + [[x, 21] for x in range(2, known_to + 1)] + [[1, 20]]
+    return {"roundId": "r1", "turnNo": turn, "size": [SIZE, SIZE], "cells": cells, "walls": walls, "mice": mice}
+
+
+def open_state(turn, mice):
+    """Открытое поле 7x7 у спавна (3..9, 3..9), остальное туман."""
+    cells = [[x, y] for x in range(3, 10) for y in range(3, 10)]
+    return {"roundId": "r1", "turnNo": turn, "size": [SIZE, SIZE], "cells": cells, "walls": [], "mice": mice}
+
+
+class RushTests(unittest.TestCase):
+    def test_groups_2_2_1_and_leaders_head_to_center(self):
+        s = ScoutsStrategy(rcfg(spawn_loot_turns=8))
+        mice = [mouse(f"m{i}", (4 + i, 5 + (i % 2))) for i in range(5)]
+        payload, _ = s.plan(open_state(1, mice), MapMemory())
+        f = s.log_fields()
+        self.assertEqual(f["scouts_phase"], "RUSH")
+        roles = sorted(s.roles.values())
+        self.assertEqual(roles, sorted([RUSH_LEADER, RUSH_LEADER, RUSH_FOLLOWER, RUSH_FOLLOWER, RUSH_SOLO]))
+        self.assertEqual(sorted(len(ms) for ms in s.groups.values()), [1, 2, 2])
+        self.assertEqual(f["scouts_groups"]["m0"], [0, "leader"])
+        self.assertEqual(f["scouts_groups"]["m1"], [0, "follower"])
+        self.assertEqual(f["scouts_groups"]["m4"], [2, "solo"])
+        cmds = {c["id"]: c for c in payload["mice"]}
+        for mid in ("m0", "m2", "m4"):
+            start = s.positions[mid]
+            end = tuple(cmds[mid]["path"][-1])
+            self.assertLess(s.k.dist_to_center(end), s.k.dist_to_center(start), mid)
+        ends = [tuple(c["path"][-1]) for c in cmds.values() if "path" in c]
+        self.assertEqual(len(ends), len(set(ends)))
+        # Пары на разных флангах: клетка в стороне от оси «чужая» ровно для одной пары.
+        cell = (30, 5)
+        self.assertNotEqual(s._wrong_side("m0")(cell) > 0, s._wrong_side("m2")(cell) > 0)
+        self.assertEqual(s._wrong_side("m4")(cell), 0.0)
+
+    def test_fewer_mice_fill_pairs_first(self):
+        for n, sizes in ((4, [2, 2]), (3, [1, 2]), (2, [2]), (1, [1])):
+            s = ScoutsStrategy(rcfg())
+            mice = [mouse(f"m{i}", (4 + i, 5)) for i in range(n)]
+            s.plan(open_state(1, mice), MapMemory())
+            self.assertEqual(sorted(len(ms) for ms in s.groups.values()), sizes, n)
+
+    def test_follower_stays_behind_leader_on_walked_cells(self):
+        s = ScoutsStrategy(rcfg())
+        s.k.safe.update({(x, 20) for x in range(2, 9)})
+        payload, _ = s.plan(gap_state(5, [mouse("a", (8, 20)), mouse("b", (2, 20))]), MapMemory())
+        self.assertEqual(s.roles, {"a": RUSH_LEADER, "b": RUSH_FOLLOWER})
+        cmds = {c["id"]: c for c in payload["mice"]}
+        fpath = [tuple(c) for c in cmds["b"]["path"]]
+        self.assertEqual(fpath[-1], (6, 20))  # 2 клетки позади ведущего
+        for c in fpath:
+            self.assertIn(c, s.k.safe)
+        self.assertGreater(cmds["a"]["path"][-1][0], 8)  # ведущий — вперёд, в туман
+
+    def test_route_detection(self):
+        s = ScoutsStrategy(rcfg(probes_target=1))
+        s.plan(corridor_state(5, [mouse("p", (2, 20))]), MapMemory())
+        self.assertEqual(s.phase, "ROLES")
+        self.assertEqual(s.roles["p"], PROBE)
+        s2 = ScoutsStrategy(rcfg(probes_target=1))
+        s2.plan(gap_state(5, [mouse("p", (2, 20))]), MapMemory())
+        self.assertEqual(s2.phase, "RUSH")
+        self.assertEqual(s2.roles["p"], RUSH_SOLO)
+
+    def test_route_found_switches_to_roles(self):
+        """Туман в коридоре открылся — со следующей проверки фаза ROLES."""
+        s = ScoutsStrategy(rcfg(probes_target=1, route_check_every=1))
+        mem = MapMemory()
+        s.plan(gap_state(5, [mouse("p", (2, 20))]), mem)
+        self.assertEqual(s.phase, "RUSH")
+        s.plan(corridor_state(6, [mouse("p", (2, 20))]), mem)
+        self.assertEqual(s.phase, "ROLES")
+
+    def test_leader_death_promotes_follower(self):
+        s = ScoutsStrategy(rcfg())
+        mem = MapMemory()
+        s.k.safe.update({(x, 20) for x in range(2, 9)})
+        s.plan(gap_state(5, [mouse("a", (8, 20)), mouse("b", (4, 20))]), mem)
+        self.assertEqual(s.roles["b"], RUSH_FOLLOWER)
+        payload, _ = s.plan(gap_state(6, [mouse("b", (6, 20))]), mem)
+        self.assertEqual(s.roles, {"b": RUSH_SOLO})
+        self.assertEqual(s.log_fields()["scouts_groups"]["b"], [0, "solo"])
+        self.assertGreater(payload["mice"][0]["path"][-1][0], 6)
+
+    def test_no_spawn_loot_in_rush(self):
+        s = ScoutsStrategy(rcfg(spawn_loot_turns=8))
+        mem = MapMemory()
+        payload, _ = s.plan(gap_state(1, [mouse("a", (2, 20)), mouse("b", (3, 20))]), mem)
+        self.assertNotIn(SPAWN_LOOT, s.roles.values())
+        moving = [c for c in payload["mice"] if c.get("path")]
+        self.assertTrue(moving)
 
 
 if __name__ == "__main__":

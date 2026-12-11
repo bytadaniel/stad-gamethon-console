@@ -81,3 +81,31 @@ def search(
             f = ng + (weight * manhattan(nxt, target) if target is not None else 0)
             heapq.heappush(heap, (f, ng, nxt))
     return res
+
+
+def reachable(
+    starts: list[Vec2],
+    passable: Callable[[Vec2], bool],
+    is_goal: Callable[[Vec2], bool],
+    h: Callable[[Vec2], int],
+    max_expansions: int,
+    weight: float = 2.0,
+) -> bool:
+    """Есть ли путь из любой стартовой клетки до цели (жадный A* с нескольких стартов).
+    Только факт существования: не дотянулись за бюджет — False (проверим позже снова)."""
+    seen = set(starts)
+    heap = [(weight * h(s), 0, s) for s in starts]
+    heapq.heapify(heap)
+    expansions = 0
+    while heap and expansions < max_expansions:
+        _, g, cur = heapq.heappop(heap)
+        expansions += 1
+        if is_goal(cur):
+            return True
+        for dx, dy in STEPS:
+            nxt = (cur[0] + dx, cur[1] + dy)
+            if nxt in seen or not passable(nxt):
+                continue
+            seen.add(nxt)
+            heapq.heappush(heap, (g + 1 + weight * h(nxt), g + 1, nxt))
+    return False

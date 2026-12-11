@@ -10,6 +10,12 @@ SPAWN_LOOT = "SPAWN_LOOT"
 PROBE = "PROBE"
 CARRIER = "CARRIER"
 RETREAT = "RETREAT"
+# Фаза «рывок к центру» (strategy._plan_rush): группы ведущий + ведомый и одиночки.
+RUSH_LEADER = "RUSH_LEADER"
+RUSH_FOLLOWER = "RUSH_FOLLOWER"
+RUSH_SOLO = "RUSH_SOLO"
+PHASE_RUSH = "RUSH"
+PHASE_ROLES = "ROLES"
 
 
 @dataclass
