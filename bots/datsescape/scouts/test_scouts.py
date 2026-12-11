@@ -406,6 +406,34 @@ class RushTests(unittest.TestCase):
             self.assertTrue(cmds[mid].get("path"), cmds[mid])
             self.assertLess(s.k.dist_to_center(end[mid]), s.k.dist_to_center(start[mid]), mid)
 
+    def test_spawn_zone_beats_enemy_threat(self):
+        """Живой test-18: враг у спавна «запирал» ведомых в кармане, пока сток HP их не убил.
+        Коридор y=5 — единственный выход из спавна, и он ведёт к врагу."""
+        def st(turn, mice, enemy=None):
+            cells = [[x, 5] for x in range(2, 17)]
+            walls = [[x, 4] for x in range(1, 17)] + [[x, 6] for x in range(1, 17)] + [[1, 5]]
+            out = {"roundId": "r1", "turnNo": turn, "size": [SIZE, SIZE], "cells": cells, "walls": walls, "mice": mice}
+            if enemy:
+                out["enemy"] = [enemy]
+            return out
+
+        s = ScoutsStrategy(rcfg())
+        mem = MapMemory()
+        s.plan(st(1, [mouse(i, (x, 5)) for i, x in zip("abcd", (2, 3, 4, 5))]), mem)
+        self.assertEqual(s.k.exp_spawn, (3, 5))
+        enemy = {"id": "e1", "position": [11, 5], "facing": "left", "hp": 100, "speed": 5,
+                 "dashCooldown": 0, "immunityTurns": 0, "pocket": {"coins": 0}, "equipment": {}}
+        mice = [mouse("a", (16, 5)), mouse("b", (3, 5)), mouse("c", (15, 5)), mouse("d", (2, 5))]
+        payload, _ = s.plan(st(9, mice, enemy), mem)
+        self.assertIn((3, 5), s.enemy_threat)
+        cmds = {c["id"]: c for c in payload["mice"]}
+        start = {m["id"]: tuple(m["position"]) for m in mice}
+        end, hits = self._apply(payload, start)
+        self.assertEqual(hits, [])
+        for mid in ("b", "d"):
+            self.assertTrue(cmds[mid].get("path"), cmds[mid])
+            self.assertGreater(end[mid][0], start[mid][0], mid)
+
     def test_spawn_bounce_marks_halo(self):
         s = ScoutsStrategy(rcfg())
         mem = MapMemory()
