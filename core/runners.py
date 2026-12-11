@@ -192,6 +192,16 @@ class ImageRuntime:
         formatted = f"[{ts}] {clean}"
         with self.lock:
             self.logs.append(formatted)
+            # Если бот сообщил имя активного раунда (name=<round_name>), разделяем runtime-лог по раундам
+            if "name=" in clean and "Round=" in clean and self.runtime_log_path is not None:
+                for token_part in clean.split():
+                    if token_part.startswith("name="):
+                        rname = token_part[5:].strip()
+                        if rname and rname != "-":
+                            safe_rname = "".join(c if c.isalnum() or c in "-_" else "_" for c in rname)
+                            if safe_rname:
+                                self.runtime_log_path = self.runtime_log_path.parent / f"{safe_rname}.runtime.log"
+                        break
             log_path = self.runtime_log_path
         if log_path is not None:
             try:
@@ -514,7 +524,10 @@ class BotManager:
                 out_path = ""
             with rt.lock:
                 rt.current_log_file = out_path
-                rt.runtime_log_path = log_dir / "runtime.log"
+                if str(img.get("kind", "bot")) == "bot" and explicit_log_file:
+                    rt.runtime_log_path = log_dir / f"{Path(explicit_log_file).stem}.runtime.log"
+                else:
+                    rt.runtime_log_path = log_dir / "runtime.log"
             self._spawn_docker(rt, img, out_path)
         except Exception as exc:
             with rt.lock:

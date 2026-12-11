@@ -5,38 +5,73 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DatsEscape Visualizer</title>
   <style>
-    :root { --bg:#0b0f14; --panel:#161c24; --card:#0e1319; --border:#262f3b; --text:#e6edf3; --muted:#8b949e; --accent:#2563eb; --green:#16a34a; }
+    :root { --bg:#0b0f14; --panel:#161c24; --card:#0e1319; --border:#262f3b; --text:#e6edf3; --muted:#8b949e; --accent:#2563eb; --green:#16a34a; --danger:#ef4444; }
     * { box-sizing: border-box; }
     body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); display:flex; flex-direction:column; height:100vh; overflow:hidden; }
-    .topbar { background:var(--panel); border-bottom:1px solid var(--border); padding:10px 16px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-    select, button, input[type="range"] { background:var(--card); border:1px solid var(--border); color:var(--text); border-radius:5px; padding:5px 10px; font-size:12px; }
-    button { cursor:pointer; font-weight:500; }
+    .topbar { background:var(--panel); border-bottom:1px solid var(--border); padding:8px 14px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    select, button, input[type="range"] { background:var(--card); border:1px solid var(--border); color:var(--text); border-radius:5px; padding:5px 9px; font-size:12px; }
+    button { cursor:pointer; font-weight:500; transition:border-color 0.15s; }
+    button:hover { border-color:#4b5563; }
     .mode-btn.active-live { background:var(--green); border-color:var(--green); color:#fff; }
     .mode-btn.active-tl { background:var(--accent); border-color:var(--accent); color:#fff; }
-    .timeline-bar { background:#11161d; border-bottom:1px solid var(--border); padding:8px 16px; display:flex; align-items:center; gap:8px; }
+    .toggle-btn.on { background:#1e293b; border-color:#38bdf8; color:#38bdf8; }
+    .follow-pill { display:none; background:#1e3a8a; border:1px solid #3b82f6; color:#dbeafe; border-radius:5px; padding:4px 9px; font-size:12px; align-items:center; gap:6px; }
+    .follow-pill.active { display:inline-flex; }
+    .timeline-bar { background:#11161d; border-bottom:1px solid var(--border); padding:7px 14px; display:flex; align-items:center; gap:8px; }
     .timeline-bar input[type="range"] { flex:1; padding:0; }
-    .main { flex:1; display:grid; grid-template-columns:1fr 310px; min-height:0; }
+    .main { flex:1; display:grid; grid-template-columns:1fr 350px; min-height:0; }
     .canvas-wrap { position:relative; background:#070a0e; overflow:hidden; }
     canvas { width:100%; height:100%; display:block; cursor:grab; }
-    .sidebar { background:var(--panel); border-left:1px solid var(--border); padding:14px; overflow-y:auto; font-size:12px; }
-    .stat-grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:12px; }
-    .stat-box { background:var(--card); border:1px solid var(--border); border-radius:5px; padding:8px 10px; }
-    .stat-label { font-size:10px; text-transform:uppercase; color:var(--muted); }
-    .stat-val { font-size:16px; font-weight:700; margin-top:2px; }
-    .mouse-card { background:var(--card); border:1px solid var(--border); border-radius:5px; padding:7px 9px; margin-bottom:6px; }
+    .hud-hint { position:absolute; left:12px; bottom:10px; font-size:11px; color:var(--muted); background:rgba(14,19,25,0.8); border:1px solid var(--border); border-radius:5px; padding:4px 8px; pointer-events:none; }
+    .legend { position:absolute; right:12px; top:12px; background:rgba(14,19,25,0.88); border:1px solid var(--border); border-radius:7px; padding:8px 10px; font-size:11px; color:#cbd5e1; pointer-events:none; display:grid; grid-template-columns:auto auto; gap:4px 12px; backdrop-filter:blur(4px); }
+    .leg-item { display:flex; align-items:center; gap:6px; }
+    .leg-sw { width:10px; height:10px; border-radius:2px; display:inline-block; flex-shrink:0; }
+    .sidebar { background:var(--panel); border-left:1px solid var(--border); padding:12px; overflow-y:auto; font-size:12px; }
+    .stat-grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:7px; margin-bottom:12px; }
+    .stat-box { background:var(--card); border:1px solid var(--border); border-radius:6px; padding:7px 9px; }
+    .stat-label { font-size:10px; text-transform:uppercase; letter-spacing:0.4px; color:var(--muted); }
+    .stat-val { font-size:15px; font-weight:700; margin-top:2px; font-variant-numeric:tabular-nums; }
+    .stat-sub { font-size:10px; color:var(--muted); margin-top:1px; }
+    .sec-title { font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:var(--muted); margin:10px 0 6px; display:flex; justify-content:space-between; }
+    .mouse-card { background:var(--card); border:1px solid var(--border); border-radius:6px; padding:8px 9px; margin-bottom:6px; cursor:pointer; transition:border-color 0.15s, background 0.15s; }
+    .mouse-card:hover { border-color:#475569; }
+    .mouse-card.following { border-color:#38bdf8; background:#0f172a; }
+    .mouse-card.dead { opacity:0.75; border-color:rgba(239,68,68,0.45); }
+    .mc-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+    .mc-id { display:flex; align-items:center; gap:6px; font-weight:700; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    .dot { width:9px; height:9px; border-radius:50%; display:inline-block; flex-shrink:0; }
+    .hp-track { height:5px; background:#1f2937; border-radius:3px; overflow:hidden; margin:5px 0; }
+    .hp-fill { height:100%; transition:width 0.25s ease; }
+    .mc-meta { display:flex; justify-content:space-between; color:var(--muted); font-size:11px; margin-top:3px; }
+    .badges { display:flex; gap:4px; flex-wrap:wrap; margin-top:5px; }
+    .badge { font-size:10px; padding:1px 5px; border-radius:4px; border:1px solid var(--border); background:#131922; color:#cbd5e1; }
+    .badge-coin { border-color:#f59e0b; color:#fbbf24; }
+    .badge-cheese { border-color:#eab308; color:#fde047; }
+    .badge-eq { border-color:#a855f7; color:#d8b4fe; }
+    .badge-dead { border-color:#ef4444; color:#fca5a5; }
+    .ev-row { font-size:11px; padding:4px 6px; border-bottom:1px solid var(--border); color:#cbd5e1; display:flex; justify-content:space-between; gap:6px; }
     .sub { color:var(--muted); font-size:11px; }
   </style>
 </head>
 <body>
   <div class="topbar">
     <strong>DatsEscape Visualizer</strong>
-    <select id="fileSelect" style="min-width:260px" onchange="onFileChange(this.value)"></select>
-    <button onclick="loadFiles(true)">Refresh Files</button>
+    <select id="fileSelect" style="min-width:230px" onchange="onFileChange(this.value)"></select>
+    <button onclick="loadFiles(true)">Refresh</button>
     <div style="display:flex; gap:4px;">
       <button class="mode-btn active-live" id="btnLive" onclick="setMode('live')">LIVE</button>
       <button class="mode-btn" id="btnTimeline" onclick="setMode('timeline')">TIMELINE</button>
     </div>
     <button onclick="resetCamera()">Center View</button>
+    <button class="toggle-btn on" id="btnTrails" onclick="toggleLayer('trails')">Trails</button>
+    <button class="toggle-btn on" id="btnPaths" onclick="toggleLayer('paths')">Paths</button>
+    <button class="toggle-btn on" id="btnBalls" onclick="toggleLayer('balls')">Ball Vectors</button>
+    <button class="toggle-btn on" id="btnSafe" onclick="toggleLayer('safe')">Safe Routes</button>
+    <button class="toggle-btn on" id="btnLegend" onclick="toggleLegend()">Legend</button>
+    <span class="follow-pill" id="followPill">
+      <span id="followLabel">Following</span>
+      <button style="padding:1px 6px; font-size:11px;" onclick="setFollow(null)">×</button>
+    </span>
   </div>
   <div class="timeline-bar" id="timelineBar" style="display:none">
     <button onclick="stepFrame(-999999)">|&lt;</button>
@@ -44,60 +79,140 @@
     <button id="btnPlay" onclick="togglePlay()">Play</button>
     <button onclick="stepFrame(1)">&gt;</button>
     <button onclick="stepFrame(999999)">&gt;|</button>
-    <input type="range" id="scrubber" min="0" max="0" value="0" oninput="fetchFrame(parseInt(this.value,10))" />
+    <input type="range" id="scrubber" min="0" max="0" value="0" oninput="onScrub(parseInt(this.value,10))" />
     <span id="frameCounter">0 / 0</span>
   </div>
   <div class="main">
-    <div class="canvas-wrap"><canvas id="view2d"></canvas></div>
+    <div class="canvas-wrap">
+      <canvas id="view2d"></canvas>
+      <div class="legend" id="mapLegend">
+        <div class="leg-item"><span class="leg-sw" style="background:#182436; border:1px solid #334155"></span>Visible</div>
+        <div class="leg-item"><span class="leg-sw" style="background:#0c121c; border:1px solid #1e293b"></span>Fog</div>
+        <div class="leg-item"><span class="leg-sw" style="background:rgba(16,185,129,0.35)"></span>Safe Route</div>
+        <div class="leg-item"><span class="leg-sw" style="background:rgba(244,63,94,0.4)"></span>Ball Rail</div>
+        <div class="leg-item"><span class="leg-sw" style="background:radial-gradient(circle at 35% 35%,#fef08a,#d97706); border-radius:50%"></span>Coin</div>
+        <div class="leg-item"><span class="leg-sw" style="background:linear-gradient(135deg,#fef08a,#eab308); clip-path:polygon(50% 10%,95% 88%,5% 88%)"></span>Cheese</div>
+        <div class="leg-item"><span class="leg-sw" style="background:#9333ea; border:1px solid #fbbf24; border-radius:4px"></span>Bag / Gear</div>
+        <div class="leg-item"><span class="leg-sw" style="background:radial-gradient(circle,#f472b6,#be185d); border-radius:50%"></span>Spiked Ball</div>
+        <div class="leg-item"><span class="leg-sw" style="background:radial-gradient(circle,#020617 45%,#f97316 80%); border-radius:50%"></span>Pit Trap</div>
+        <div class="leg-item"><span class="leg-sw" style="background:radial-gradient(circle,#cffafe,#06b6d4); border-radius:50%"></span>Teleport</div>
+        <div class="leg-item"><span class="leg-sw" style="background:rgba(56,189,248,0.35); border:1px solid #38bdf8"></span>Exit 5×5</div>
+        <div class="leg-item"><span class="leg-sw" style="background:linear-gradient(90deg,#ef4444,#4ade80); border-radius:50%"></span>Rat / Mouse</div>
+      </div>
+      <div class="hud-hint">Drag to pan · Wheel to zoom · Click mouse to follow/unfollow</div>
+    </div>
     <div class="sidebar">
       <div class="stat-grid">
-        <div class="stat-box"><div class="stat-label">Turn</div><div class="stat-val" id="valTurn">—</div></div>
-        <div class="stat-box"><div class="stat-label">Mice</div><div class="stat-val" id="valMice">—</div></div>
-        <div class="stat-box"><div class="stat-label">Enemies</div><div class="stat-val" id="valEnemies">—</div></div>
-        <div class="stat-box"><div class="stat-label">Coins</div><div class="stat-val" id="valCoins">—</div></div>
+        <div class="stat-box"><div class="stat-label">Turn</div><div class="stat-val" id="valTurn">—</div><div class="stat-sub" id="valNext">next: —</div></div>
+        <div class="stat-box"><div class="stat-label">Alive / Squad</div><div class="stat-val" id="valMice">—</div><div class="stat-sub" id="valExitDist">min dist: —</div></div>
+        <div class="stat-box"><div class="stat-label">Pocket Loot</div><div class="stat-val" id="valPocketCoins">0</div><div class="stat-sub" id="valPocketCheese">0 cheese on squad</div></div>
+        <div class="stat-box"><div class="stat-label">Threats / Map</div><div class="stat-val" id="valThreats">0 / 0</div><div class="stat-sub" id="valVisibleLoot">coins:0 cheese:0</div></div>
       </div>
-      <div class="sub" style="margin-bottom:6px; text-transform:uppercase;">Squad</div>
+      <div class="sec-title"><span>Squad (click to track)</span><span id="squadCount">—</span></div>
       <div id="miceList"></div>
+      <div class="sec-title"><span>Recent Trap Events</span></div>
+      <div id="eventsList" class="stat-box" style="padding:4px 6px; max-height:160px; overflow-y:auto;"></div>
     </div>
   </div>
 <script>
-let mode = "live", selectedFile = "", curIndex = 0, totalFrames = 0, curFrame = null;
+const PALETTE = ["#4ade80","#38bdf8","#fb923c","#facc15","#a78bfa","#2dd4bf","#f472b6","#a3e635","#818cf8","#34d399"];
+const DIRS = { up:[0,-1], down:[0,1], left:[-1,0], right:[1,0] };
+
+let mode = "live", selectedFile = "", curIndex = 0, totalFrames = 0;
+let curFrame = null, prevFrame = null;
+let animStartMs = 0, animDurMs = 800;
 let playing = false, playTimer = null;
 let cam = { cx: 0, cy: 0, zoom: 18 };
-let drag = null;
+let drag = null, dragMoved = false;
+let followMouseId = null;
+let layers = { trails: true, paths: true, balls: true, safe: true };
+let mouseColorMap = new Map();
+let lastRenderedMice = [];
+
 const canvas = document.getElementById("view2d");
 const ctx = canvas.getContext("2d");
+
+function getMouseColor(id) {
+  if (!mouseColorMap.has(id)) mouseColorMap.set(id, PALETTE[mouseColorMap.size % PALETTE.length]);
+  return mouseColorMap.get(id);
+}
+
+function toggleLayer(k) {
+  layers[k] = !layers[k];
+  const map = { trails:"btnTrails", paths:"btnPaths", balls:"btnBalls", safe:"btnSafe" };
+  document.getElementById(map[k]).className = "toggle-btn" + (layers[k] ? " on" : "");
+}
+
+function toggleLegend() {
+  const el = document.getElementById("mapLegend");
+  const btn = document.getElementById("btnLegend");
+  const show = el.style.display === "none";
+  el.style.display = show ? "grid" : "none";
+  btn.className = "toggle-btn" + (show ? " on" : "");
+}
+
+function setFollow(mid) {
+  followMouseId = (followMouseId === mid) ? null : mid;
+  const pill = document.getElementById("followPill");
+  if (followMouseId) {
+    pill.classList.add("active");
+    document.getElementById("followLabel").textContent = `Tracking ${followMouseId.slice(0,8)}`;
+  } else {
+    pill.classList.remove("active");
+  }
+  renderTelemetry();
+}
+
+function focusPoint(x, y) {
+  cam.cx = x; cam.cy = y;
+  if (cam.zoom < 14) cam.zoom = 18;
+}
 
 function resize() {
   const r = canvas.parentElement.getBoundingClientRect();
   canvas.width = Math.max(200, Math.floor(r.width * devicePixelRatio));
   canvas.height = Math.max(200, Math.floor(r.height * devicePixelRatio));
-  draw();
 }
 window.addEventListener("resize", resize);
-canvas.addEventListener("mousedown", e => { drag = { x: e.clientX, y: e.clientY }; });
-window.addEventListener("mouseup", () => { drag = null; });
+
+canvas.addEventListener("mousedown", e => { drag = { x: e.clientX, y: e.clientY }; dragMoved = false; });
+window.addEventListener("mouseup", e => {
+  if (drag && !dragMoved && e.target === canvas) {
+    const rect = canvas.getBoundingClientRect();
+    const wx = cam.cx + ((e.clientX - rect.left) * devicePixelRatio - canvas.width / 2) / cam.zoom;
+    const wy = cam.cy + ((e.clientY - rect.top) * devicePixelRatio - canvas.height / 2) / cam.zoom;
+    let bestId = null, bestD = 1.6;
+    for (const m of lastRenderedMice) {
+      const d = Math.hypot(m.x - wx, m.y - wy);
+      if (d < bestD) { bestD = d; bestId = m.id; }
+    }
+    if (bestId) setFollow(bestId);
+  }
+  drag = null;
+});
 window.addEventListener("mousemove", e => {
   if (!drag) return;
-  cam.cx -= ((e.clientX - drag.x) * devicePixelRatio) / cam.zoom;
-  cam.cy -= ((e.clientY - drag.y) * devicePixelRatio) / cam.zoom;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  if (Math.abs(dx) + Math.abs(dy) > 3) dragMoved = true;
+  if (dragMoved && followMouseId) setFollow(null);
+  cam.cx -= (dx * devicePixelRatio) / cam.zoom;
+  cam.cy -= (dy * devicePixelRatio) / cam.zoom;
   drag.x = e.clientX; drag.y = e.clientY;
-  draw();
 });
 canvas.addEventListener("wheel", e => {
   e.preventDefault();
-  cam.zoom = Math.max(4, Math.min(60, cam.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
-  draw();
+  cam.zoom = Math.max(3, Math.min(64, cam.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
 }, { passive: false });
 
 function resetCamera() {
+  setFollow(null);
   const mice = (curFrame && curFrame.mice) || [];
   if (mice.length && mice[0].position) {
     cam.cx = mice[0].position[0]; cam.cy = mice[0].position[1];
-  } else { cam.cx = 0; cam.cy = 0; }
-  cam.zoom = 18;
-  draw();
+  } else { cam.cx = 450; cam.cy = 450; }
+  cam.zoom = 16;
 }
+
 function setMode(m) {
   mode = m; playing = false;
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
@@ -105,19 +220,30 @@ function setMode(m) {
   document.getElementById("btnLive").className = "mode-btn" + (m === "live" ? " active-live" : "");
   document.getElementById("btnTimeline").className = "mode-btn" + (m === "timeline" ? " active-tl" : "");
   document.getElementById("timelineBar").style.display = m === "timeline" ? "flex" : "none";
-  fetchFrame(m === "live" ? -1 : curIndex);
+  fetchFrame(m === "live" ? -1 : curIndex, false);
 }
+
 function togglePlay() {
   playing = !playing;
   document.getElementById("btnPlay").textContent = playing ? "Pause" : "Play";
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
-  if (playing) playTimer = setInterval(() => stepFrame(1), 350);
+  if (playing) playTimer = setInterval(() => stepFrame(1), 360);
 }
+
 function stepFrame(d) {
   if (!totalFrames) return;
-  fetchFrame(Math.max(0, Math.min(totalFrames - 1, curIndex + d)));
+  fetchFrame(Math.max(0, Math.min(totalFrames - 1, curIndex + d)), true);
 }
-function onFileChange(p) { selectedFile = p; curIndex = 0; fetchFrame(mode === "live" ? -1 : 0); }
+
+function onScrub(val) {
+  fetchFrame(val, false);
+}
+
+function onFileChange(p) {
+  selectedFile = p; curIndex = 0; curFrame = null; prevFrame = null;
+  mouseColorMap.clear(); setFollow(null);
+  fetchFrame(mode === "live" ? -1 : 0, false);
+}
 
 async function loadFiles(keep = false) {
   const res = await fetch("api/files");
@@ -127,85 +253,890 @@ async function loadFiles(keep = false) {
   if (!files.length) { sel.innerHTML = '<option value="">No .jsonl files</option>'; return; }
   sel.innerHTML = files.map(f => `<option value="${f.path}">${f.label}</option>`).join("");
   if (keep && selectedFile && files.some(f => f.path === selectedFile)) sel.value = selectedFile;
-  else { selectedFile = files[0].path; sel.value = selectedFile; fetchFrame(mode === "live" ? -1 : 0); }
+  else { selectedFile = files[0].path; sel.value = selectedFile; fetchFrame(mode === "live" ? -1 : 0, false); }
 }
 
-async function fetchFrame(idx) {
+async function fetchFrame(idx, animate = true) {
   if (!selectedFile) return;
   const res = await fetch(`api/frame?file=${encodeURIComponent(selectedFile)}&index=${idx}`);
   if (!res.ok) return;
   const d = await res.json();
-  totalFrames = d.total_frames || 0;
-  curIndex = d.index || 0;
+  const nextTotal = d.total_frames || 0;
+  const nextIdx = d.index || 0;
   const firstLoad = !curFrame;
-  curFrame = d.frame;
+  const changed = firstLoad || nextIdx !== curIndex || (d.frame && curFrame && d.frame.turnNo !== curFrame.turnNo);
+  totalFrames = nextTotal;
+  curIndex = nextIdx;
   document.getElementById("scrubber").max = Math.max(0, totalFrames - 1);
   document.getElementById("scrubber").value = curIndex;
   document.getElementById("frameCounter").textContent = `${totalFrames ? curIndex + 1 : 0} / ${totalFrames}`;
+  if (!changed) return;
+
+  prevFrame = curFrame;
+  curFrame = d.frame;
+  animStartMs = performance.now();
+  animDurMs = animate ? (playing ? 320 : 850) : 0;
   if (firstLoad) resetCamera();
   renderTelemetry();
-  draw();
+}
+
+function inferExitCenter(f) {
+  if (!f) return [450, 450];
+  const exList = f.evacuationCells || f.exitCells || f.exits;
+  if (Array.isArray(exList) && exList.length) {
+    let sx = 0, sy = 0, cnt = 0;
+    for (const c of exList) {
+      const p = c.position || c;
+      if (Array.isArray(p) && p.length >= 2) { sx += p[0]; sy += p[1]; cnt++; }
+    }
+    if (cnt) return [Math.round(sx / cnt), Math.round(sy / cnt)];
+  }
+  const ms = f.mapSize || f.arenaSize;
+  if (Array.isArray(ms) && ms.length >= 2) return [Math.floor(ms[0] / 2), Math.floor(ms[1] / 2)];
+  const sample = (f.explored_cells && f.explored_cells.length) ? f.explored_cells : (f.cells || []);
+  let hasNeg = false, hasLarge = false;
+  for (const p of sample) {
+    if (p[0] < 0 || p[1] < 0) hasNeg = true;
+    if (p[0] > 100 || p[1] > 100) hasLarge = true;
+  }
+  return (!hasNeg && hasLarge) ? [450, 450] : [0, 0];
 }
 
 function renderTelemetry() {
   const f = curFrame; if (!f) return;
   const mice = f.mice || [];
+  const dead = f.dead_mice || [];
+  const exitCenter = inferExitCenter(f);
+
   document.getElementById("valTurn").textContent = f.turnNo ?? "—";
-  document.getElementById("valMice").textContent = mice.length;
-  document.getElementById("valEnemies").textContent = (f.enemy || []).length;
-  document.getElementById("valCoins").textContent = (f.coins || []).length;
-  document.getElementById("miceList").innerHTML = mice.map(m => {
+  document.getElementById("valNext").textContent = f.nextTurnIn !== undefined ? `next: ${Number(f.nextTurnIn).toFixed(2)}s` : "replay";
+  const expTotal = Math.max(mice.length + dead.length, f.expedition_total || mice.length);
+  document.getElementById("valMice").textContent = `${mice.length} / ${expTotal}` + (f.bot_generation ? ` · Gen #${f.bot_generation}` : "");
+  let minDist = null, totalCoins = 0, totalCheese = 0;
+  for (const m of mice) {
+    const p = m.position || [0,0];
+    const dist = Math.abs(p[0] - exitCenter[0]) + Math.abs(p[1] - exitCenter[1]);
+    if (minDist === null || dist < minDist) minDist = dist;
+    totalCoins += (m.pocket && m.pocket.coins) || 0;
+    totalCheese += (m.pocket && m.pocket.cheese) || 0;
+  }
+  document.getElementById("valExitDist").textContent = minDist !== null ? `min dist: ${minDist}` : "min dist: —";
+  document.getElementById("valPocketCoins").textContent = `${totalCoins} coins`;
+  document.getElementById("valPocketCheese").textContent = `${totalCheese} cheese on squad`;
+  document.getElementById("valThreats").textContent = `${(f.enemy || []).length} en / ${(f.traps || []).length} ball`;
+  const eqCount = (f.boots||[]).length + (f.belts||[]).length + (f.armors||[]).length + (f.caps||[]).length + (f.bags||[]).length;
+  document.getElementById("valVisibleLoot").textContent = `c:${(f.coins||[]).length} ch:${(f.cheese||[]).length} eq:${eqCount}`;
+  document.getElementById("squadCount").textContent = `${mice.length} alive · ${dead.length} dead`;
+
+  const aliveHtml = mice.map(m => {
+    const mid = String(m.id);
+    const col = getMouseColor(mid);
+    const hp = Number(m.hp ?? 100);
+    const hpColor = hp > 60 ? "#22c55e" : hp > 30 ? "#eab308" : "#ef4444";
     const p = m.pocket || {};
-    return `<div class="mouse-card"><b>${String(m.id).slice(0,8)}</b> HP:${m.hp ?? 100} Spd:${m.speed ?? 5}<div class="sub">Pos:[${(m.position||[]).join(",")}] Coins:${p.coins||0} Cheese:${p.cheese||0}</div></div>`;
+    const eq = m.equipment || {};
+    const pos = m.position || [0,0];
+    const dist = Math.abs(pos[0] - exitCenter[0]) + Math.abs(pos[1] - exitCenter[1]);
+    const isFollow = followMouseId === mid;
+    const eqBadges = [
+      eq.boots ? `<span class="badge badge-eq">Boots</span>` : "",
+      eq.cap ? `<span class="badge badge-eq">Cap</span>` : "",
+      eq.armor ? `<span class="badge badge-eq">Armor</span>` : "",
+      eq.belt ? `<span class="badge badge-eq">Belt</span>` : "",
+    ].join("");
+    const dmgList = (f.hp_events && f.hp_events[mid]) || [];
+    const dmgHtml = dmgList.length
+      ? `<div class="sub" style="margin-top:4px; color:#fca5a5;">${dmgList.slice().reverse().map(d => `t=${d.turn}: ${d.delta}HP (${d.reason})`).join(" · ")}</div>`
+      : "";
+    const roleName = (f.bot_roles && f.bot_roles[mid]) || "";
+    const roleBadge = roleName ? `<span class="badge" style="border-color:#38bdf8; color:#bae6fd">${roleName}</span>` : "";
+    return `<div class="mouse-card${isFollow ? " following" : ""}" onclick="setFollow('${mid}')">
+      <div class="mc-head">
+        <span class="mc-id"><span class="dot" style="background:${col}"></span>${mid.slice(0,8)}</span>
+        <span class="sub">${isFollow ? "TRACKING" : `d=${dist}`}</span>
+      </div>
+      <div class="hp-track"><div class="hp-fill" style="width:${Math.max(0,Math.min(100,hp))}%; background:${hpColor}"></div></div>
+      <div class="mc-meta"><span>HP:${hp} Spd:${m.speed ?? 5} ${m.facing || ""}</span><span>[${pos.join(",")}]</span></div>
+      <div class="badges">
+        ${roleBadge}
+        <span class="badge badge-coin">Coins:${p.coins||0}</span>
+        <span class="badge badge-cheese">Cheese:${p.cheese||0}</span>
+        ${m.dashCooldown ? `<span class="badge">CD:${m.dashCooldown}</span>` : ""}
+        ${eqBadges}
+      </div>
+      ${dmgHtml}
+    </div>`;
   }).join("");
+
+  const deadHtml = dead.map(dm => {
+    const mid = String(dm.id);
+    const pos = dm.position || [0,0];
+    return `<div class="mouse-card dead" onclick="focusPoint(${pos[0]}, ${pos[1]})">
+      <div class="mc-head">
+        <span class="mc-id" style="color:#fca5a5"><span class="dot" style="background:#ef4444"></span>${mid.slice(0,8)} ✕</span>
+        <span class="badge badge-dead">DEAD t=${dm.death_turn}</span>
+      </div>
+      <div class="mc-meta"><span>Cause: <b style="color:#fca5a5">${dm.death_reason || "unknown"}</b> (hp=${dm.last_hp ?? "?"})</span><span>[${pos.join(",")}]</span></div>
+    </div>`;
+  }).join("");
+  document.getElementById("miceList").innerHTML = aliveHtml + deadHtml;
+
+  const evs = (f.recent_events || []).slice().reverse();
+  document.getElementById("eventsList").innerHTML = evs.length ? evs.map(ev =>
+    `<div class="ev-row"><span>t=${ev.turn} <b>${ev.type || "trap"}</b></span><span class="sub">${String(ev.mouseId||"").slice(0,6)} [${(ev.position||[]).join(",")}]</span></div>`
+  ).join("") : '<div class="sub" style="padding:4px">No trap events in current expedition</div>';
 }
 
-function draw() {
+function interpAlongPath(prevPos, curPos, pathPts, alpha) {
+  if (!prevPos) return curPos;
+  const jump = Math.abs(curPos[0] - prevPos[0]) + Math.abs(curPos[1] - prevPos[1]);
+  if (jump === 0 || jump > 15) return curPos;
+  if (Array.isArray(pathPts) && pathPts.length >= 2) {
+    const last = pathPts[pathPts.length - 1];
+    if (last[0] === curPos[0] && last[1] === curPos[1]) {
+      const segs = pathPts.length - 1;
+      const t = alpha * segs;
+      const idx = Math.min(segs - 1, Math.floor(t));
+      const local = t - idx;
+      const a = pathPts[idx], b = pathPts[idx + 1];
+      return [a[0] + (b[0] - a[0]) * local, a[1] + (b[1] - a[1]) * local];
+    }
+  }
+  return [prevPos[0] + (curPos[0] - prevPos[0]) * alpha, prevPos[1] + (curPos[1] - prevPos[1]) * alpha];
+}
+
+function facingToAngle(dirStr, fallbackAngle = 0) {
+  const dv = DIRS[String(dirStr || "").toLowerCase()];
+  return dv ? Math.atan2(dv[1], dv[0]) : fallbackAngle;
+}
+
+function interpPoseAlongPath(prevPos, curPos, pathPts, alpha, facingStr) {
+  let ang = facingToAngle(facingStr, 0);
+  if (!prevPos) return { pos: curPos, angle: ang };
+  const jump = Math.abs(curPos[0] - prevPos[0]) + Math.abs(curPos[1] - prevPos[1]);
+  if (jump === 0 || jump > 15) return { pos: curPos, angle: ang };
+  if (Array.isArray(pathPts) && pathPts.length >= 2) {
+    const last = pathPts[pathPts.length - 1];
+    if (last[0] === curPos[0] && last[1] === curPos[1]) {
+      const segs = pathPts.length - 1;
+      const t = alpha * segs;
+      const idx = Math.min(segs - 1, Math.floor(t));
+      const local = t - idx;
+      const a = pathPts[idx], b = pathPts[idx + 1];
+      const dx = b[0] - a[0], dy = b[1] - a[1];
+      if (alpha < 0.96 && (dx !== 0 || dy !== 0)) ang = Math.atan2(dy, dx);
+      return { pos: [a[0] + dx * local, a[1] + dy * local], angle: ang };
+    }
+  }
+  const dx = curPos[0] - prevPos[0], dy = curPos[1] - prevPos[1];
+  if (alpha < 0.96 && (dx !== 0 || dy !== 0)) ang = Math.atan2(dy, dx);
+  return { pos: [prevPos[0] + dx * alpha, prevPos[1] + dy * alpha], angle: ang };
+}
+
+function drawMouseSprite(px, py, radius, angle, bodyColor, opts = {}) {
+  const isEnemy = !!opts.isEnemy;
+  const eq = opts.equipment || {};
+  const zoom = opts.zoom || 14;
+  const tailPhase = opts.tailPhase || 0;
+  const r = Math.max(3.6, radius);
+
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(angle);
+
+  // Мягкая тень под мышкой
+  ctx.fillStyle = "rgba(0, 0, 0, 0.42)";
+  ctx.beginPath();
+  ctx.ellipse(-r * 0.05, r * 0.12, r * 1.15, r * 0.85, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Волнистый хвостик сзади (-X)
+  const wag = Math.sin(tailPhase) * r * 0.28;
+  ctx.strokeStyle = isEnemy ? "#991b1b" : "#f4b4c0";
+  ctx.lineWidth = Math.max(1.2, r * 0.2);
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(-r * 0.85, 0);
+  ctx.bezierCurveTo(-r * 1.35, -r * 0.35 + wag, -r * 1.75, r * 0.4 + wag, -r * 2.15, wag * 0.6);
+  ctx.stroke();
+
+  // Сапожки (бирюзовые лапки по бокам), если экипированы
+  if (!isEnemy && eq.boots) {
+    ctx.fillStyle = "#38bdf8";
+    ctx.beginPath();
+    ctx.ellipse(-r * 0.15, -r * 0.82, r * 0.34, r * 0.22, -0.25, 0, Math.PI * 2);
+    ctx.ellipse(-r * 0.15, r * 0.82, r * 0.34, r * 0.22, 0.25, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Тело грушевидной формы, вытянутое к мордочке (+X)
+  const bodyGrad = ctx.createRadialGradient(r * 0.15, -r * 0.18, r * 0.1, -r * 0.1, 0, r * 1.3);
+  if (isEnemy) {
+    bodyGrad.addColorStop(0, "#f87171");
+    bodyGrad.addColorStop(0.6, "#dc2626");
+    bodyGrad.addColorStop(1, "#7f1d1d");
+  } else {
+    bodyGrad.addColorStop(0, "#ffffff");
+    bodyGrad.addColorStop(0.28, bodyColor);
+    bodyGrad.addColorStop(1, "#0f172a");
+  }
+  ctx.fillStyle = bodyGrad;
+  ctx.strokeStyle = isEnemy ? "#450a0a" : "#0b1120";
+  ctx.lineWidth = Math.max(1, r * 0.12);
+
+  ctx.beginPath();
+  ctx.moveTo(r * 1.32, 0); // кончик носа
+  ctx.bezierCurveTo(r * 0.9, -r * 0.52, r * 0.15, -r * 0.92, -r * 0.55, -r * 0.78);
+  ctx.bezierCurveTo(-r * 1.05, -r * 0.68, -r * 1.12, r * 0.68, -r * 0.55, r * 0.78);
+  ctx.bezierCurveTo(r * 0.15, r * 0.92, r * 0.9, r * 0.52, r * 1.32, 0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  // Надетая броня (серебристые щитки на спинке) и пояс
+  if (!isEnemy && eq.armor) {
+    ctx.fillStyle = "rgba(226, 232, 240, 0.85)";
+    ctx.strokeStyle = "#475569";
+    ctx.lineWidth = Math.max(0.8, r * 0.1);
+    ctx.beginPath();
+    ctx.ellipse(-r * 0.28, 0, r * 0.52, r * 0.64, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  if (!isEnemy && eq.belt) {
+    ctx.strokeStyle = "#fb923c";
+    ctx.lineWidth = Math.max(1.4, r * 0.22);
+    ctx.beginPath();
+    ctx.moveTo(-r * 0.05, -r * 0.7);
+    ctx.lineTo(-r * 0.05, r * 0.7);
+    ctx.stroke();
+  }
+
+  // Ушки
+  if (isEnemy) {
+    // Острые треугольные крысиные уши
+    for (const sgn of [-1, 1]) {
+      ctx.fillStyle = "#991b1b";
+      ctx.strokeStyle = "#450a0a";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(r * 0.28, sgn * r * 0.36);
+      ctx.lineTo(-r * 0.2, sgn * r * 1.02);
+      ctx.lineTo(-r * 0.25, sgn * r * 0.45);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
+  } else {
+    // Круглые мышиные ушки с розовой раковиной
+    const earR = r * 0.42;
+    for (const sgn of [-1, 1]) {
+      ctx.fillStyle = bodyColor;
+      ctx.strokeStyle = "#0b1120";
+      ctx.lineWidth = Math.max(0.8, r * 0.1);
+      ctx.beginPath();
+      ctx.arc(r * 0.12, sgn * r * 0.66, earR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (zoom >= 8) {
+        ctx.fillStyle = "#fda4af";
+        ctx.beginPath();
+        ctx.arc(r * 0.15, sgn * r * 0.66, earR * 0.56, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // Каска (на макушке между ушами)
+  if (!isEnemy && eq.cap) {
+    ctx.fillStyle = "#a855f7";
+    ctx.strokeStyle = "#f3e8ff";
+    ctx.lineWidth = Math.max(0.8, r * 0.1);
+    ctx.beginPath();
+    ctx.arc(r * 0.2, 0, r * 0.42, -Math.PI * 0.6, Math.PI * 0.6);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Глаза (смотрят вперёд)
+  if (zoom >= 7) {
+    const eyeX = r * 0.62, eyeY = r * 0.26, eyeR = Math.max(1.1, r * 0.15);
+    for (const sgn of [-1, 1]) {
+      if (isEnemy) {
+        ctx.fillStyle = "#fde047";
+        ctx.beginPath();
+        ctx.ellipse(eyeX, sgn * eyeY, eyeR * 1.15, eyeR * 0.72, sgn * 0.35, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = "#090d14";
+        ctx.beginPath();
+        ctx.arc(eyeX, sgn * eyeY, eyeR, 0, Math.PI * 2);
+        ctx.fill();
+        if (zoom >= 13) {
+          ctx.fillStyle = "#ffffff";
+          ctx.beginPath();
+          ctx.arc(eyeX + eyeR * 0.28, sgn * eyeY - eyeR * 0.25, eyeR * 0.36, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  // Носик на кончике мордочки (+X) + усики (при достаточном зуме)
+  ctx.fillStyle = isEnemy ? "#fecaca" : "#fb7185";
+  ctx.beginPath();
+  ctx.arc(r * 1.26, 0, Math.max(1.2, r * 0.19), 0, Math.PI * 2);
+  ctx.fill();
+
+  if (zoom >= 11) {
+    if (isEnemy) {
+      // Маленькие белые клыки
+      ctx.fillStyle = "#f8fafc";
+      for (const sgn of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(r * 0.96, sgn * r * 0.18);
+        ctx.lineTo(r * 1.12, sgn * r * 0.34);
+        ctx.lineTo(r * 0.86, sgn * r * 0.28);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else {
+      // Усики-вибриссы
+      ctx.strokeStyle = "rgba(226, 232, 240, 0.7)";
+      ctx.lineWidth = Math.max(0.7, r * 0.06);
+      for (const sgn of [-1, 1]) {
+        for (const spread of [0.22, 0.48]) {
+          ctx.beginPath();
+          ctx.moveTo(r * 1.08, sgn * r * 0.1);
+          ctx.lineTo(r * 1.15 + (spread > 0.3 ? -r * 0.1 : r * 0.08), sgn * r * (0.28 + spread));
+          ctx.stroke();
+        }
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+function drawCheeseWedge(cx, cy, z) {
+  const r = Math.max(3.2, z * 0.36);
+  ctx.save();
+  ctx.translate(cx, cy);
+  // Нижняя корочка (3D толщина)
+  ctx.fillStyle = "#ca8a04";
+  ctx.beginPath();
+  ctx.moveTo(-r * 0.95, r * 0.3);
+  ctx.lineTo(r * 0.95, r * 0.55);
+  ctx.lineTo(r * 0.95, r * 0.85);
+  ctx.lineTo(-r * 0.95, r * 0.62);
+  ctx.closePath();
+  ctx.fill();
+  // Верхний жёлтый клин
+  ctx.fillStyle = "#fde047";
+  ctx.strokeStyle = "#eab308";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(-r * 0.2, -r * 0.85);
+  ctx.lineTo(r * 0.95, r * 0.55);
+  ctx.lineTo(-r * 0.95, r * 0.3);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  // Сырные дырочки
+  if (z >= 9) {
+    ctx.fillStyle = "#b45309";
+    ctx.beginPath(); ctx.arc(0, r * 0.05, r * 0.18, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(-r * 0.42, r * 0.18, r * 0.13, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(r * 0.36, r * 0.34, r * 0.12, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawGoldCoin(cx, cy, z) {
+  const r = Math.max(2.8, z * 0.3);
+  ctx.save();
+  const g = ctx.createRadialGradient(cx - r * 0.3, cy - r * 0.3, r * 0.1, cx, cy, r);
+  g.addColorStop(0, "#fef08a");
+  g.addColorStop(0.55, "#f59e0b");
+  g.addColorStop(1, "#b45309");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#fde68a";
+  ctx.lineWidth = Math.max(0.8, z * 0.05);
+  ctx.stroke();
+  if (z >= 12) {
+    ctx.strokeStyle = "rgba(120, 53, 15, 0.7)";
+    ctx.beginPath(); ctx.arc(cx, cy, r * 0.62, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawLootBag(cx, cy, z, hasCoins) {
+  const r = Math.max(3.5, z * 0.34);
+  ctx.save();
+  ctx.translate(cx, cy);
+  // Мешок
+  ctx.fillStyle = hasCoins ? "#7e22ce" : "#581c87";
+  ctx.strokeStyle = hasCoins ? "#fbbf24" : "#c084fc";
+  ctx.lineWidth = Math.max(1, z * 0.07);
+  ctx.beginPath();
+  ctx.moveTo(-r * 0.35, -r * 0.75);
+  ctx.lineTo(r * 0.35, -r * 0.75);
+  ctx.lineTo(r * 0.22, -r * 0.42);
+  ctx.bezierCurveTo(r * 0.95, -r * 0.15, r * 0.95, r * 0.85, 0, r * 0.88);
+  ctx.bezierCurveTo(-r * 0.95, r * 0.85, -r * 0.95, -r * 0.15, -r * 0.22, -r * 0.42);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  // Перевязка горловины
+  ctx.strokeStyle = "#fde047";
+  ctx.lineWidth = Math.max(1, z * 0.08);
+  ctx.beginPath();
+  ctx.moveTo(-r * 0.26, -r * 0.42);
+  ctx.lineTo(r * 0.26, -r * 0.42);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawEquipmentIcon(cx, cy, z, kind) {
+  const r = Math.max(3.5, z * 0.36);
+  ctx.save();
+  ctx.translate(cx, cy);
+  if (kind === "boots") {
+    ctx.fillStyle = "#38bdf8";
+    ctx.strokeStyle = "#bae6fd";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(-r * 0.5, -r * 0.7);
+    ctx.lineTo(r * 0.05, -r * 0.7);
+    ctx.lineTo(r * 0.05, r * 0.15);
+    ctx.lineTo(r * 0.75, r * 0.25);
+    ctx.lineTo(r * 0.75, r * 0.7);
+    ctx.lineTo(-r * 0.5, r * 0.7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  } else if (kind === "caps") {
+    ctx.fillStyle = "#c084fc";
+    ctx.strokeStyle = "#f3e8ff";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(0, r * 0.15, r * 0.72, Math.PI, 0);
+    ctx.lineTo(r * 0.9, r * 0.35);
+    ctx.lineTo(-r * 0.8, r * 0.35);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  } else if (kind === "armors") {
+    ctx.fillStyle = "#cbd5e1";
+    ctx.strokeStyle = "#475569";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(-r * 0.65, -r * 0.65);
+    ctx.lineTo(r * 0.65, -r * 0.65);
+    ctx.lineTo(r * 0.65, r * 0.05);
+    ctx.quadraticCurveTo(0, r * 0.95, 0, r * 0.95);
+    ctx.quadraticCurveTo(0, r * 0.95, -r * 0.65, r * 0.05);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  } else {
+    // belt
+    ctx.fillStyle = "#fb923c";
+    ctx.strokeStyle = "#fed7aa";
+    ctx.lineWidth = 1;
+    ctx.fillRect(-r * 0.8, -r * 0.35, r * 1.6, r * 0.7);
+    ctx.strokeStyle = "#fde047";
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(-r * 0.26, -r * 0.32, r * 0.52, r * 0.64);
+  }
+  ctx.restore();
+}
+
+function drawSpikedBall(cx, cy, z, nowMs) {
+  const r = Math.max(3.4, z * 0.36);
+  const spin = (nowMs * 0.004) % (Math.PI * 2);
+  ctx.save();
+  ctx.translate(cx, cy);
+  // Шипы по кругу
+  ctx.fillStyle = "#f472b6";
+  const spikes = 8;
+  for (let i = 0; i < spikes; i++) {
+    const a = spin + (i * Math.PI * 2) / spikes;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * r * 1.38, Math.sin(a) * r * 1.38);
+    ctx.lineTo(Math.cos(a + 0.28) * r * 0.72, Math.sin(a + 0.28) * r * 0.72);
+    ctx.lineTo(Math.cos(a - 0.28) * r * 0.72, Math.sin(a - 0.28) * r * 0.72);
+    ctx.closePath();
+    ctx.fill();
+  }
+  // Ядро шара
+  const g = ctx.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.1, 0, 0, r);
+  g.addColorStop(0, "#fbcfe8");
+  g.addColorStop(0.5, "#ec4899");
+  g.addColorStop(1, "#831843");
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 0.88, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function renderFrame() {
   const w = canvas.width, h = canvas.height;
   ctx.clearRect(0, 0, w, h);
-  if (!curFrame) return;
+  if (!curFrame) { requestAnimationFrame(renderFrame); return; }
+
+  const nowMs = performance.now();
+  const rawAlpha = animDurMs > 0 ? Math.min(1, Math.max(0, (nowMs - animStartMs) / animDurMs)) : 1;
+  const alpha = 1 - Math.pow(1 - rawAlpha, 2); // плавный ease-out
+
+  // Предвычисляем интерполированные координаты и угол поворота мышей
+  const prevMap = new Map();
+  if (prevFrame && Array.isArray(prevFrame.mice)) {
+    for (const pm of prevFrame.mice) prevMap.set(String(pm.id), pm);
+  }
+  const prevOverlay = curFrame.prev_mice || {};
+  const prevPaths = (prevFrame && prevFrame.bot_paths) || {};
+  const liveMice = [];
+  for (const m of curFrame.mice || []) {
+    const mid = String(m.id);
+    const curP = m.position;
+    if (!curP) continue;
+    const pm = prevMap.get(mid);
+    const prevP = pm ? pm.position : prevOverlay[mid];
+    const pose = interpPoseAlongPath(prevP, curP, prevPaths[mid], alpha, m.facing);
+    liveMice.push({ id: mid, raw: m, x: pose.pos[0], y: pose.pos[1], angle: pose.angle });
+  }
+  lastRenderedMice = liveMice;
+
+  if (followMouseId) {
+    const target = liveMice.find(m => m.id === followMouseId);
+    if (target) {
+      cam.cx += (target.x - cam.cx) * 0.25;
+      cam.cy += (target.y - cam.cy) * 0.25;
+    }
+  }
+
   const z = cam.zoom;
   const sx = x => w / 2 + (x - cam.cx) * z;
   const sy = y => h / 2 + (y - cam.cy) * z;
 
-  ctx.fillStyle = "#161c24";
-  for (const c of curFrame.cells || []) ctx.fillRect(sx(c[0]) - z/2, sy(c[1]) - z/2, z - 1, z - 1);
-  ctx.fillStyle = "#4b5563";
-  for (const wl of curFrame.walls || []) ctx.fillRect(sx(wl[0]) - z/2, sy(wl[1]) - z/2, z, z);
-  ctx.fillStyle = "#f59e0b";
-  for (const cn of curFrame.coins || []) ctx.fillRect(sx(cn[0]) - z*0.25, sy(cn[1]) - z*0.25, z*0.5, z*0.5);
-  ctx.fillStyle = "#fde047";
-  for (const ch of curFrame.cheese || []) ctx.fillRect(sx(ch[0]) - z*0.22, sy(ch[1]) - z*0.22, z*0.44, z*0.44);
-  ctx.fillStyle = "#a855f7";
-  for (const eq of [...(curFrame.boots||[]), ...(curFrame.belts||[]), ...(curFrame.armors||[]), ...(curFrame.caps||[]), ...(curFrame.bags||[])]) {
-    ctx.fillRect(sx(eq[0]) - z*0.25, sy(eq[1]) - z*0.25, z*0.5, z*0.5);
+  // 1. Разведанная область в тумане войны (ландшафт из прошлых ходов)
+  ctx.fillStyle = "#0c121c";
+  for (const c of curFrame.explored_cells || []) ctx.fillRect(sx(c[0]) - z/2, sy(c[1]) - z/2, z - 0.4, z - 0.4);
+  ctx.fillStyle = "#1b2535";
+  for (const wl of curFrame.explored_walls || []) ctx.fillRect(sx(wl[0]) - z/2, sy(wl[1]) - z/2, z, z);
+
+  // 2. Текущая активная область видимости + безопасные тропы + рельсы шаров
+  ctx.fillStyle = "#182436";
+  for (const c of curFrame.cells || []) {
+    const cx = sx(c[0]) - z/2, cy = sy(c[1]) - z/2;
+    ctx.fillRect(cx, cy, z - 0.35, z - 0.35);
+    if (z >= 14) {
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+      ctx.lineWidth = 0.6;
+      ctx.strokeRect(cx, cy, z, z);
+    }
   }
-  ctx.fillStyle = "#ec4899";
-  for (const tr of curFrame.traps || []) {
-    const p = tr.position || tr;
-    ctx.beginPath(); ctx.arc(sx(p[0]), sy(p[1]), z*0.35, 0, Math.PI*2); ctx.fill();
+  if (layers.safe && curFrame.verified_safe) {
+    ctx.fillStyle = "rgba(16, 185, 129, 0.11)";
+    for (const sc of curFrame.verified_safe) ctx.fillRect(sx(sc[0]) - z/2, sy(sc[1]) - z/2, z - 0.4, z - 0.4);
   }
-  ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2;
-  for (const pts of Object.values(curFrame.bot_paths || {})) {
-    if (!pts || pts.length < 2) continue;
-    ctx.beginPath(); ctx.moveTo(sx(pts[0][0]), sy(pts[0][1]));
-    for (let i = 1; i < pts.length; i++) ctx.lineTo(sx(pts[i][0]), sy(pts[i][1]));
+  if (layers.balls && curFrame.ball_lanes) {
+    ctx.fillStyle = "rgba(244, 63, 94, 0.16)";
+    for (const bl of curFrame.ball_lanes) ctx.fillRect(sx(bl[0]) - z/2, sy(bl[1]) - z/2, z - 0.4, z - 0.4);
+  }
+  // Объёмные каменные стены в активном обзоре
+  for (const wl of curFrame.walls || []) {
+    const wx = sx(wl[0]) - z/2, wy = sy(wl[1]) - z/2;
+    ctx.fillStyle = "#475569";
+    ctx.fillRect(wx, wy, z, z);
+    if (z >= 8) {
+      ctx.fillStyle = "#64748b";
+      ctx.fillRect(wx + 1, wy + 1, z - 2, Math.max(2, z * 0.24));
+      ctx.fillStyle = "#334155";
+      ctx.fillRect(wx, wy + z - Math.max(1.5, z * 0.14), z, Math.max(1.5, z * 0.14));
+      if (z >= 14) {
+        ctx.strokeStyle = "rgba(15, 23, 42, 0.45)";
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.moveTo(wx, wy + z * 0.5); ctx.lineTo(wx + z, wy + z * 0.5);
+        ctx.moveTo(wx + z * 0.5, wy); ctx.lineTo(wx + z * 0.5, wy + z * 0.5);
+        ctx.stroke();
+      }
+    }
+  }
+
+  // Открытые стационарные ловушки (бездонные люки и спиральные телепорты)
+  for (const st of curFrame.known_static_traps || []) {
+    const p = st.position; if (!p) continue;
+    const cx = sx(p[0]), cy = sy(p[1]), r = Math.max(3.5, z * 0.38);
+    ctx.save();
+    ctx.globalAlpha = st.active ? 0.96 : 0.45;
+    if (st.type === "teleport") {
+      ctx.strokeStyle = "#22d3ee";
+      ctx.fillStyle = "rgba(6, 182, 212, 0.25)";
+      ctx.lineWidth = Math.max(1.4, z * 0.1);
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = "#cffafe";
+      ctx.beginPath(); ctx.arc(cx, cy, r * 0.52, (nowMs * 0.005) % 6.28, (nowMs * 0.005) % 6.28 + Math.PI * 1.4); ctx.stroke();
+    } else {
+      ctx.fillStyle = "#020617";
+      ctx.strokeStyle = "#f97316";
+      ctx.lineWidth = Math.max(1.6, z * 0.12);
+      ctx.beginPath(); ctx.arc(cx, cy, r * 0.92, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    if (z >= 10) {
+      ctx.fillStyle = st.type === "teleport" ? "#a5f3fc" : "#fdba74";
+      ctx.font = `bold ${Math.max(8, Math.round(z * 0.42))}px monospace`;
+      ctx.textAlign = "center";
+      ctx.fillText(st.type === "teleport" ? "TP" : "PIT", cx, cy - r - 2);
+    }
+    ctx.restore();
+  }
+
+  // Зона эвакуации 5x5
+  const exitCenter = inferExitCenter(curFrame);
+  const exitList = curFrame.evacuationCells || curFrame.exitCells || curFrame.exits;
+  ctx.save();
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.85)";
+  ctx.fillStyle = "rgba(56, 189, 248, 0.16)";
+  ctx.lineWidth = 2;
+  if (Array.isArray(exitList) && exitList.length) {
+    for (const c of exitList) {
+      const p = c.position || c;
+      if (Array.isArray(p) && p.length >= 2) {
+        ctx.fillRect(sx(p[0]) - z/2, sy(p[1]) - z/2, z, z);
+        ctx.strokeRect(sx(p[0]) - z/2, sy(p[1]) - z/2, z, z);
+      }
+    }
+  } else {
+    const r5 = (exitCenter[0] === 0 && exitCenter[1] === 0) ? 1 : 5;
+    ctx.fillRect(sx(exitCenter[0]) - (z * r5)/2, sy(exitCenter[1]) - (z * r5)/2, z * r5, z * r5);
+    ctx.strokeRect(sx(exitCenter[0]) - (z * r5)/2, sy(exitCenter[1]) - (z * r5)/2, z * r5, z * r5);
+  }
+  ctx.beginPath();
+  ctx.arc(sx(exitCenter[0]), sy(exitCenter[1]), Math.max(4, z * 0.7), 0, Math.PI * 2);
+  ctx.stroke();
+  if (z >= 6) {
+    ctx.fillStyle = "#bae6fd";
+    ctx.font = `bold ${Math.max(9, Math.round(z * 0.55))}px monospace`;
+    ctx.textAlign = "center";
+    ctx.fillText("EXIT", sx(exitCenter[0]), sy(exitCenter[1]) + 3);
+  }
+  ctx.restore();
+
+  // Реалистичный лут: монеты, ломтики сыра, экипировка, мешки
+  for (const cn of curFrame.coins || []) drawGoldCoin(sx(cn[0]), sy(cn[1]), z);
+  for (const ch of curFrame.cheese || []) drawCheeseWedge(sx(ch[0]), sy(ch[1]), z);
+  for (const [arr, kind] of [
+    [curFrame.boots || [], "boots"],
+    [curFrame.caps || [], "caps"],
+    [curFrame.armors || [], "armors"],
+    [curFrame.belts || [], "belts"],
+  ]) {
+    for (const eq of arr) {
+      const p = eq.position || eq; if (!p || p.length < 2) continue;
+      drawEquipmentIcon(sx(p[0]), sy(p[1]), z, kind);
+    }
+  }
+  for (const bg of curFrame.bags || []) {
+    const p = bg.position || bg; if (!p || p.length < 2) continue;
+    const hasCoins = bg && typeof bg === "object" && (bg.coins || 0) > 0;
+    drawLootBag(sx(p[0]), sy(p[1]), z, hasCoins);
+  }
+
+  // Пройденный хвост пути (буфер последних 30 клеток)
+  if (layers.trails && curFrame.trails) {
+    for (const m of liveMice) {
+      const pts = curFrame.trails[m.id];
+      if (!pts || pts.length < 2) continue;
+      const col = getMouseColor(m.id);
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (let i = 1; i < pts.length; i++) {
+        ctx.globalAlpha = 0.12 + 0.45 * (i / pts.length);
+        ctx.lineWidth = Math.max(1.2, z * 0.14 * (0.4 + 0.6 * i / pts.length));
+        ctx.beginPath();
+        ctx.moveTo(sx(pts[i-1][0]), sy(pts[i-1][1]));
+        ctx.lineTo(sx(pts[i][0]), sy(pts[i][1]));
+        ctx.stroke();
+      }
+      // Соединяем хвост с текущей интерполированной позицией
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = Math.max(1.5, z * 0.14);
+      ctx.beginPath();
+      ctx.moveTo(sx(pts[pts.length - 1][0]), sy(pts[pts.length - 1][1]));
+      ctx.lineTo(sx(m.x), sy(m.y));
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  // Будущий путь вперёд (bot_paths)
+  if (layers.paths && curFrame.bot_paths) {
+    for (const [mid, pts] of Object.entries(curFrame.bot_paths)) {
+      if (!pts || pts.length < 2) continue;
+      const col = getMouseColor(mid);
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.85;
+      ctx.lineWidth = Math.max(1.5, z * 0.12);
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(sx(pts[0][0]), sy(pts[0][1]));
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(sx(pts[i][0]), sy(pts[i][1]));
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const last = pts[pts.length - 1];
+      ctx.fillStyle = col;
+      ctx.beginPath(); ctx.arc(sx(last[0]), sy(last[1]), Math.max(2, z*0.14), 0, Math.PI*2); ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // Крестики погибших мышей текущего похода (до эвакуации / респавна нового отряда)
+  for (const dm of curFrame.dead_mice || []) {
+    const p = dm.position; if (!p) continue;
+    const cx = sx(p[0]), cy = sy(p[1]);
+    const r = Math.max(4, z * 0.36);
+    ctx.save();
+    ctx.strokeStyle = "#ef4444";
+    ctx.lineWidth = Math.max(2, z * 0.16);
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(cx - r, cy - r); ctx.lineTo(cx + r, cy + r);
+    ctx.moveTo(cx + r, cy - r); ctx.lineTo(cx - r, cy + r);
     ctx.stroke();
+    if (z >= 9) {
+      ctx.fillStyle = "#fca5a5";
+      ctx.font = `bold ${Math.max(9, Math.round(z * 0.55))}px monospace`;
+      ctx.textAlign = "center";
+      ctx.fillText(`${String(dm.id).slice(0, 4)} (${dm.death_reason || "?"})`, cx, cy - r - 3);
+    }
+    ctx.restore();
   }
-  ctx.fillStyle = "#ef4444";
+
+  // Катящиеся шары (+ вектор движения на 6 клеток вперёд)
+  const prevTraps = (prevFrame && prevFrame.traps) || [];
+  for (const tr of curFrame.traps || []) {
+    const p = tr.position || tr; if (!p) continue;
+    let drawX = p[0], drawY = p[1];
+    if (alpha < 1 && prevTraps.length) {
+      let bestP = null, bestD = 9;
+      for (const pt of prevTraps) {
+        const pp = pt.position || pt;
+        if (!pp) continue;
+        const d = Math.abs(pp[0] - p[0]) + Math.abs(pp[1] - p[1]);
+        if (d < bestD) { bestD = d; bestP = pp; }
+      }
+      if (bestP) { drawX = bestP[0] + (p[0] - bestP[0]) * alpha; drawY = bestP[1] + (p[1] - bestP[1]) * alpha; }
+    }
+    const cx = sx(drawX), cy = sy(drawY);
+    if (layers.balls && tr.facing && DIRS[String(tr.facing).toLowerCase()]) {
+      const dv = DIRS[String(tr.facing).toLowerCase()];
+      const ex = sx(drawX + dv[0] * 6), ey = sy(drawY + dv[1] * 6);
+      ctx.save();
+      ctx.strokeStyle = "rgba(236, 72, 153, 0.6)";
+      ctx.lineWidth = Math.max(2, z * 0.2);
+      ctx.setLineDash([5, 3]);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      // Наконечник вектора траектории шара
+      const ang = Math.atan2(dv[1], dv[0]);
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#f472b6";
+      ctx.beginPath();
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(ex - Math.cos(ang - 0.5) * Math.max(4, z * 0.35), ey - Math.sin(ang - 0.5) * Math.max(4, z * 0.35));
+      ctx.lineTo(ex - Math.cos(ang + 0.5) * Math.max(4, z * 0.35), ey - Math.sin(ang + 0.5) * Math.max(4, z * 0.35));
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+    drawSpikedBall(cx, cy, z, nowMs);
+  }
+
+  // Враги — злобные боевые крысы (с интерполяцией, поворотом по facing и клыками)
+  const prevEnemyMap = new Map();
+  if (prevFrame && Array.isArray(prevFrame.enemy)) {
+    for (const pe of prevFrame.enemy) prevEnemyMap.set(String(pe.id), pe);
+  }
   for (const en of curFrame.enemy || []) {
     const p = en.position; if (!p) continue;
-    ctx.beginPath(); ctx.arc(sx(p[0]), sy(p[1]), z*0.38, 0, Math.PI*2); ctx.fill();
+    const pe = prevEnemyMap.get(String(en.id));
+    let ex = p[0], ey = p[1];
+    let eAng = facingToAngle(en.facing, 0);
+    if (pe && pe.position) {
+      const d = Math.abs(p[0] - pe.position[0]) + Math.abs(p[1] - pe.position[1]);
+      if (d > 0 && d <= 15) {
+        ex = pe.position[0] + (p[0] - pe.position[0]) * alpha;
+        ey = pe.position[1] + (p[1] - pe.position[1]) * alpha;
+        if (alpha < 0.96) eAng = Math.atan2(p[1] - pe.position[1], p[0] - pe.position[0]);
+      }
+    }
+    const cx = sx(ex), cy = sy(ey), rad = Math.max(4, z * 0.42);
+    drawMouseSprite(cx, cy, rad, eAng, "#ef4444", { isEnemy: true, zoom: z, tailPhase: nowMs * 0.008 + ex });
+    if (z >= 10) {
+      ctx.fillStyle = "#fecaca";
+      ctx.font = `bold ${Math.max(9, Math.round(z * 0.48))}px monospace`;
+      ctx.textAlign = "center";
+      ctx.fillText(String(en.hp ?? 100), cx, cy - rad - 5);
+    }
   }
-  ctx.fillStyle = "#4ade80";
-  for (const m of curFrame.mice || []) {
-    const p = m.position; if (!p) continue;
-    ctx.beginPath(); ctx.arc(sx(p[0]), sy(p[1]), z*0.4, 0, Math.PI*2); ctx.fill();
+
+  // Свои живые мыши — реалистичные мышки (ушки, мордочка, носик, глазки, усики, хвостик, экипировка)
+  const rolesObj = curFrame.bot_roles || {};
+  for (let i = 0; i < liveMice.length; i++) {
+    const m = liveMice[i];
+    const col = getMouseColor(m.id);
+    const cx = sx(m.x), cy = sy(m.y), rad = Math.max(4.5, z * 0.44);
+    if (followMouseId === m.id) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.9)";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.arc(cx, cy, rad * 1.75, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    }
+    const eq = m.raw.equipment || {};
+    drawMouseSprite(cx, cy, rad, m.angle, col, {
+      isEnemy: false,
+      equipment: eq,
+      zoom: z,
+      tailPhase: nowMs * 0.007 + i * 1.7,
+    });
+
+    if (z >= 10) {
+      const hp = Number(m.raw.hp ?? 100);
+      const bw = Math.max(20, z * 1.15);
+      ctx.fillStyle = "rgba(0,0,0,0.72)";
+      ctx.fillRect(cx - bw/2, cy - rad - 9, bw, 3.8);
+      ctx.fillStyle = hp > 60 ? "#22c55e" : hp > 30 ? "#eab308" : "#ef4444";
+      ctx.fillRect(cx - bw/2, cy - rad - 9, bw * Math.max(0, Math.min(1, hp / 100)), 3.8);
+      ctx.fillStyle = "#f1f5f9";
+      ctx.font = `bold ${Math.max(9, Math.round(z * 0.48))}px monospace`;
+      ctx.textAlign = "center";
+      const roleShort = rolesObj[m.id] ? `[${String(rolesObj[m.id])[0]}] ` : "";
+      const coinLbl = (m.raw.pocket && m.raw.pocket.coins) ? ` ·${m.raw.pocket.coins}c` : "";
+      ctx.fillText(roleShort + m.id.slice(0, 4) + coinLbl, cx, cy - rad - 12);
+    }
   }
+
+  requestAnimationFrame(renderFrame);
 }
 
-resize(); loadFiles(false);
-setInterval(() => { if (mode === "live" && selectedFile) fetchFrame(-1); }, 1000);
+resize();
+loadFiles(false);
+setInterval(() => { if (mode === "live" && selectedFile) fetchFrame(-1, true); }, 450);
+requestAnimationFrame(renderFrame);
 </script>
 </body>
 </html>

@@ -133,6 +133,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _safe_filename(name: str) -> str:
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in name.strip())
+
+
+def resolve_active_round_name(
+    client: KeepAliveClient, limiter: RateLimiter, rounds_path: str = "/api/rounds"
+) -> str:
+    try:
+        limiter.acquire()
+        data, _ = client.request_json("GET", rounds_path)
+    except Exception:
+        return ""
+    rounds = data.get("rounds") if isinstance(data, dict) else None
+    if not isinstance(rounds, list):
+        return ""
+    for r in rounds:
+        if isinstance(r, dict) and str(r.get("status", "")).lower() == "active":
+            name = str(r.get("name", "")).strip()
+            if name:
+                return name
+    return ""
+
+
 def run_bot(args: argparse.Namespace) -> None:
     token = resolve_token(args)
     client = KeepAliveClient(args.host, token)
@@ -158,7 +181,14 @@ def run_bot(args: argparse.Namespace) -> None:
             if round_id and round_id != last_round_id:
                 last_round_id = round_id
                 last_acted_turn = None
-                print(f"[DatsEscape Bot] Round={round_id}", flush=True)
+                round_name = resolve_active_round_name(client, limiter)
+                safe_name = _safe_filename(round_name or round_id)
+                if safe_name:
+                    out_path = out_path.parent / f"{safe_name}.jsonl"
+                print(
+                    f"[DatsEscape Bot] Round={round_id} name={round_name or '-'} output={out_path}",
+                    flush=True,
+                )
 
             if isinstance(turn_no, int) and turn_no == last_acted_turn:
                 if args.once:
@@ -170,18 +200,23 @@ def run_bot(args: argparse.Namespace) -> None:
             cmd_payload, bot_paths = plan_moves_with_paths(arena, memory)
             calc_ms = (time.monotonic() - t0) * 1000.0
 
-            limiter.acquire()
-            move_resp, _ = client.request_json("POST", args.move_path, cmd_payload)
+            if cmd_payload.get("mice"):
+                limiter.acquire()
+                move_resp, _ = client.request_json("POST", args.move_path, cmd_payload)
+                errs = move_resp.get("errors") or []
+            else:
+                errs = []
 
             state_for_log = dict(arena)
             state_for_log["bot_paths"] = bot_paths
+            state_for_log["bot_roles"] = dict(memory.mouse_roles)
+            state_for_log["bot_generation"] = memory.generation
             append_jsonl(out_path, state_for_log)
             if isinstance(turn_no, int):
                 last_acted_turn = turn_no
 
             mice_count = len(arena.get("mice") or [])
             cmds_count = len(cmd_payload.get("mice") or [])
-            errs = move_resp.get("errors") or []
             print(
                 f"turn={turn_no} mice={mice_count} cmds={cmds_count} calc={calc_ms:.1f}ms next={next_turn_in:.2f}s errs={errs}",
                 flush=True,
