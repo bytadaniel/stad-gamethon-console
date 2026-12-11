@@ -1,15 +1,310 @@
-"""D. Колонна «разведчик + ведомые» (флаг FLAGS.column). None = legacy."""
+"""D. Колонна «разведчик + ведомые» (флаг FLAGS.column). None = legacy.
+
+Идея: новые клетки открывает только разведчик (1, при отряде >= 8 — 2). Остальные
+мыши (ведомые) ходят только по безопасному слою (клетки, пройденные без срабатывания
+ловушки), тянутся за разведчиком, подбирают лут на слое (или в 1 шаге от него) и
+при эвакуации идут к выходу тоже по слою.
+
+Разведчик стабилен между ходами (memory.column_state) и меняется, только если получил
+урон (hp ниже, чем при назначении), погиб или пропал. Новый — мышь с полным HP,
+предпочтительно с кепкой (поглощает удар ловушки) и сыром, без монет, ближе к выходу.
+Если полного HP нет ни у кого — самая здоровая мышь с сыром; если и таких нет —
+разведчика нет, все стоят на безопасном слое.
+"""
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass, field
+import heapq
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+Vec2 = Tuple[int, int]
+
+FULL_HP = 100
+SCOUTS_BIG_SQUAD = 8          # с этого размера отряда — 2 разведчика
+FOLLOWER_KNOWN_COST = 4.0     # цена видимой, но непроверенной клетки для ведомого (A*)
+FOLLOWER_LOOT_RADIUS = 10     # дальность (шаги по слою) за лутом для ведомого
+FOLLOWER_EVAC_LOOT_RADIUS = 4 # то же при эвакуации
+ANCHOR_EXIT_WEIGHT = 0.3      # притяжение цели ведомого к выходу (в доле от притяжения к разведчику)
+MAX_EXPANSIONS = 5000         # предел Дейкстры по слою на одну мышь
+DANGER_PEN = 5.0              # штраф клетки (рельса шара и т.п.), с которого ведомый сходит со слоя на 1 шаг
+
+SCOUT = "SCOUT"
+FOLLOWER = "FOLLOWER"
 
 
-def plan_turn(mice: list[dict[str, Any]], memory: Any, turn_no: int) -> Any:
-    """Решение на ход для отряда (кто разведчик и т.п.), передаётся в adjust_costs."""
+@dataclass
+class ColumnPlan:
+    scouts: List[str] = field(default_factory=list)
+    followers: Set[str] = field(default_factory=set)
+    positions: Dict[str, Vec2] = field(default_factory=dict)
+
+    def anchor(self) -> Optional[Vec2]:
+        for sid in self.scouts:
+            if sid in self.positions:
+                return self.positions[sid]
+        return None
+
+
+def _pt(raw: Any) -> Optional[Vec2]:
+    if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        return (int(raw[0]), int(raw[1]))
     return None
 
 
-def adjust_costs(plan: Any, mouse: dict[str, Any], costs: Any, memory: Any) -> None:
-    """Меняет PathCosts мыши (ведомым forbid_fog=True и т.п.)."""
+def _manhattan(a: Vec2, b: Vec2) -> int:
+    return abs(a[0] - b[0]) + abs(a[1] - b[1])
+
+
+def _eq(m: Dict[str, Any]) -> Dict[str, Any]:
+    eq = m.get("equipment")
+    return eq if isinstance(eq, dict) else {}
+
+
+def _pocket(m: Dict[str, Any]) -> Tuple[int, int]:
+    p = m.get("pocket") or {}
+    if isinstance(p, dict):
+        return int(p.get("coins", 0) or 0), int(p.get("cheese", 0) or 0)
+    return 0, 0
+
+
+def _hp(m: Dict[str, Any]) -> int:
+    return int(m.get("hp", FULL_HP) or 0)
+
+
+def safe_layer(memory: Any) -> Set[Vec2]:
+    """Безопасный слой: override от C (traps.safe_cells), иначе verified_safe."""
+    override = getattr(memory, "safe_layer_override", None)
+    return override if override is not None else memory.verified_safe
+
+
+def _scout_key(m: Dict[str, Any], exit_pos: Vec2) -> Tuple[Any, ...]:
+    coins, cheese = _pocket(m)
+    pos = _pt(m.get("position")) or exit_pos
+    return (
+        0 if int(_eq(m).get("cap", 0) or 0) > 0 else 1,
+        0 if cheese > 0 else 1,
+        0 if coins == 0 else 1,
+        _manhattan(pos, exit_pos),
+        str(m.get("id", "")),
+    )
+
+
+def plan_turn(mice: List[Dict[str, Any]], memory: Any, turn_no: int) -> ColumnPlan:
+    """Выбирает разведчика(ов) на ход; остальные — ведомые."""
+    plan = ColumnPlan()
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for m in mice:
+        mid = str(m.get("id", ""))
+        pos = _pt(m.get("position"))
+        if mid and pos is not None and _hp(m) > 0:
+            by_id[mid] = m
+            plan.positions[mid] = pos
+    st = getattr(memory, "column_state", None)
+    rid = getattr(memory, "round_id", "")
+    gen = getattr(memory, "generation", 1)
+    if not isinstance(st, dict) or st.get("round") != rid or st.get("gen") != gen:
+        st = {"round": rid, "gen": gen, "scouts": {}}
+    memory.column_state = st
+    if not by_id:
+        st["scouts"] = {}
+        return plan
+
+    n_scouts = 2 if len(by_id) >= SCOUTS_BIG_SQUAD else 1
+    kept: Dict[str, int] = {}
+    for sid, hp0 in st["scouts"].items():
+        m = by_id.get(sid)
+        if m is not None and _hp(m) >= hp0 and len(kept) < n_scouts:
+            kept[sid] = max(hp0, _hp(m))  # лечение поднимает базу
+    exit_pos = getattr(memory, "exit_pos", (0, 0))
+    rest = [m for mid, m in by_id.items() if mid not in kept]
+    full = sorted((m for m in rest if _hp(m) >= FULL_HP), key=lambda m: _scout_key(m, exit_pos))
+    pool = full or sorted(
+        (m for m in rest if _pocket(m)[1] > 0),
+        key=lambda m: (-_hp(m), _scout_key(m, exit_pos)),
+    )
+    if not kept and not pool and len(by_id) == 1:
+        pool = list(by_id.values())  # одиночке некого прикрывать — он сам себе разведчик
+    for m in pool:
+        if len(kept) >= n_scouts:
+            break
+        kept[str(m["id"])] = _hp(m)
+    st["scouts"] = kept
+    plan.scouts = list(kept)
+    plan.followers = {mid for mid in by_id if mid not in kept}
+    return plan
+
+
+def order(plan: Optional[ColumnPlan], ordered: List[Dict[str, Any]], memory: Any) -> List[Dict[str, Any]]:
+    """Стабильный порядок планирования: разведчики, затем ведомые от головы колонны к хвосту."""
+    if plan is None:
+        return ordered
+    anchor = plan.anchor() or getattr(memory, "exit_pos", (0, 0))
+    rank = {sid: i for i, sid in enumerate(plan.scouts)}
+
+    def key(m: Dict[str, Any]) -> Tuple[Any, ...]:
+        mid = str(m.get("id", ""))
+        if mid in rank:
+            return (0, rank[mid], 0, mid)
+        pos = _pt(m.get("position")) or anchor
+        return (1, 0, _manhattan(pos, anchor), mid)
+
+    return sorted(ordered, key=key)
+
+
+def role_of(plan: Optional[ColumnPlan], mid: str) -> Optional[str]:
+    if plan is None:
+        return None
+    if mid in plan.scouts:
+        return SCOUT
+    if mid in plan.followers:
+        return FOLLOWER
     return None
+
+
+def adjust_costs(plan: Any, mouse: Dict[str, Any], costs: Any, memory: Any) -> None:
+    """Ведомым: туман запрещён, непроверенные клетки дорогие."""
+    if role_of(plan, str(mouse.get("id", ""))) != FOLLOWER:
+        return None
+    costs.forbid_fog = True
+    costs.known = max(costs.known, FOLLOWER_KNOWN_COST)
+    return None
+
+
+def _loot_value(cell: Vec2, mouse: Dict[str, Any], memory: Any) -> float:
+    coins, cheese = _pocket(mouse)
+    eq = _eq(mouse)
+    belt = 2 if int(eq.get("belt", 0) or 0) > 0 else 0
+    coin_cap, cheese_cap = 5 + belt, 2 + belt
+    val = 0.0
+    if coins < coin_cap and cell in memory.coins:
+        val += 30.0 * max(1, int(memory.coins[cell] or 1))
+    if cheese < cheese_cap and cell in memory.cheese:
+        val += 42.0 if (_hp(mouse) <= 75 and cheese == 0) else (18.0 if cheese == 0 else 5.0)
+    item = memory.equipment.get(cell)
+    if item is not None:
+        kind, raw = item
+        if kind == "bags":
+            if coins < coin_cap and int(raw.get("coins", 0) or 0) > 0:
+                val += 30.0 * int(raw.get("coins", 0) or 0)
+            if cheese < cheese_cap and int(raw.get("cheese", 0) or 0) > 0:
+                val += 10.0
+            for k in ("boots", "cap", "armor", "belt"):
+                if int(raw.get(k, 0) or 0) > 0 and int(eq.get(k, 0) or 0) <= 0:
+                    val += 15.0
+        else:
+            sing = {"boots": "boots", "belts": "belt", "armors": "armor", "caps": "cap"}.get(kind)
+            if sing and int(eq.get(sing, 0) or 0) <= 0:
+                val += 24.0 if sing in ("boots", "cap") else 14.0
+    return val
+
+
+def follower_path(
+    plan: Optional[ColumnPlan],
+    mouse: Dict[str, Any],
+    memory: Any,
+    hard_avoid: Set[Vec2],
+    penalties: Dict[Vec2, float],
+    claimed_targets: Set[Vec2],
+    must_evacuate: bool,
+) -> Optional[List[Vec2]]:
+    """Путь ведомого по безопасному слою (None — не ведомый, legacy-логика).
+
+    Приоритет: лут на слое (или в 1 шаге от него) -> выход (при эвакуации) -> к разведчику.
+    [] — стоять на месте (цель достигнута / слой не ведёт дальше).
+    """
+    mid = str(mouse.get("id", ""))
+    if role_of(plan, mid) != FOLLOWER:
+        return None
+    pos = _pt(mouse.get("position"))
+    if pos is None:
+        return None
+    layer = safe_layer(memory)
+    own = set(plan.positions.values()) if plan else set()
+    walls = memory.walls
+    traps = memory.known_traps
+    has_loot = bool(memory.coins or memory.cheese or memory.equipment)
+
+    dist: Dict[Vec2, float] = {pos: 0.0}
+    steps: Dict[Vec2, int] = {pos: 0}
+    parent: Dict[Vec2, Optional[Vec2]] = {pos: None}
+    heap: List[Tuple[float, Vec2]] = [(0.0, pos)]
+    loot_edges: Dict[Vec2, Vec2] = {}  # непроверенная клетка с лутом -> соседняя клетка слоя
+    done: Set[Vec2] = set()
+    while heap and len(done) < MAX_EXPANSIONS:
+        d, cur = heapq.heappop(heap)
+        if cur in done:
+            continue
+        done.add(cur)
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nb = (cur[0] + dx, cur[1] + dy)
+            if nb in walls or nb in hard_avoid or nb in traps:
+                continue
+            if nb not in layer and nb not in own:
+                if nb in memory.cells and nb not in loot_edges and nb not in dist:
+                    loot_edges[nb] = cur
+                continue
+            nd = d + 1.0 + penalties.get(nb, 0.0)
+            if nd < dist.get(nb, float("inf")):
+                dist[nb] = nd
+                steps[nb] = steps[cur] + 1
+                parent[nb] = cur
+                heapq.heappush(heap, (nd, nb))
+
+    def _path_to(target: Vec2) -> List[Vec2]:
+        out: List[Vec2] = []
+        cur: Optional[Vec2] = target
+        while cur is not None and cur != pos:
+            out.append(cur)
+            cur = parent.get(cur)
+        out.reverse()
+        return out
+
+    # 1) Лут
+    radius = FOLLOWER_EVAC_LOOT_RADIUS if must_evacuate else FOLLOWER_LOOT_RADIUS
+    best: Optional[Tuple[float, Vec2]] = None
+    if has_loot:
+        for cell in list(done) + [c for c in loot_edges if c in memory.coins or c in memory.cheese or c in memory.equipment]:
+            if cell == pos or cell in claimed_targets:
+                continue
+            n = steps[cell] if cell in steps else steps[loot_edges[cell]] + 1
+            if n > radius:
+                continue
+            val = _loot_value(cell, mouse, memory)
+            if val <= 0:
+                continue
+            score = val / (n + 1.0)
+            if best is None or score > best[0]:
+                best = (score, cell)
+    if best is not None:
+        cell = best[1]
+        claimed_targets.add(cell)
+        if cell in parent:
+            return _path_to(cell)
+        edge = loot_edges[cell]
+        return [*_path_to(edge), cell] if edge != pos else [cell]
+
+    # 2) Эвакуация — к выходу по слою; 3) иначе — к разведчику (или к выходу, если его нет)
+    exit_pos: Vec2 = getattr(memory, "exit_pos", (0, 0))
+    exit_cells = getattr(memory, "exit_cells", set()) or set()
+    anchor = None if must_evacuate else (plan.anchor() if plan else None)
+
+    def score(cell: Vec2) -> Tuple[float, float]:
+        end_pen = penalties.get(cell, 0.0)
+        if anchor is None:
+            in_exit = 0 if cell in exit_cells else 1
+            return (in_exit * 1e6 + _manhattan(cell, exit_pos) + end_pen, dist[cell])
+        return (
+            _manhattan(cell, anchor) + ANCHOR_EXIT_WEIGHT * _manhattan(cell, exit_pos) + end_pen,
+            dist[cell],
+        )
+
+    target = min(done, key=score)
+    if penalties.get(target, 0.0) >= DANGER_PEN:
+        # На слое негде встать вне опасности (рельса шара) — шаг на соседнюю известную клетку
+        escapes = [c for c, e in loot_edges.items() if e == pos and penalties.get(c, 0.0) < DANGER_PEN]
+        if escapes:
+            return [min(escapes, key=lambda c: (penalties.get(c, 0.0), _manhattan(c, exit_pos)))]
+    if target == pos:
+        return []
+    return _path_to(target)

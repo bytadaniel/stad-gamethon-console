@@ -1049,6 +1049,8 @@ def plan_moves_with_paths(
     memory.mouse_roles = {}
     role_profiles = _compute_role_profiles(ordered, memory, turn_no)
     column_plan = column.plan_turn(ordered, memory, turn_no) if flags.column else None
+    if column_plan is not None:  # D: стабильный порядок — разведчик планирует первым
+        ordered = column.order(column_plan, ordered, memory)
 
     # --- E: отзыв всего отряда ---
     squad_recall = goals.squad_recall(mice, memory, turn_no) if flags.evac_goals else None
@@ -1063,6 +1065,10 @@ def plan_moves_with_paths(
             continue
         role, r_weights = role_profiles.get(mid, ("SCOUT", {"explore": 0.8, "loot": 0.5, "evac": 0.2, "guard": 0.2}))
         memory.mouse_roles[mid] = role
+        col_role = column.role_of(column_plan, mid) if column_plan is not None else None  # D:
+        if col_role is not None:  # D: метка SCOUT/FOLLOWER; разведчик ведёт себя как PATHFINDER
+            memory.mouse_roles[mid] = col_role
+            role = "PATHFINDER" if col_role == column.SCOUT else col_role
 
         # Детектор застревания и пинг-понга (осцилляция между 2-4 клетками)
         trail = memory.recent_trail.setdefault(mid, deque(maxlen=12))
@@ -1162,6 +1168,7 @@ def plan_moves_with_paths(
                     or stop_cell in mouse_hard_avoid
                     or stop_cell in reserved_ends
                     or stop_cell in enemy_positions
+                    or (column_plan is not None and any(p == stop_cell for o, p in all_positions.items() if o != mid))  # D:
                     or manhattan(pos, stop_cell) > dash_range
                 ):
                     continue
@@ -1239,7 +1246,15 @@ def plan_moves_with_paths(
             max_loot_dist = detour
 
         full_path: list[Vec2] = []
-        if is_oscillating or memory.stuck_turns.get(mid, 0) >= 3:
+        # D: ведомый идёт только по безопасному слою (лут -> выход -> за разведчиком)
+        col_path = column.follower_path(
+            column_plan, m, memory, mouse_hard_avoid, penalties, claimed_targets, bool(must_evacuate)
+        ) if column_plan is not None else None
+        if col_path is not None:  # D:
+            full_path = col_path
+            if full_path:
+                memory.last_goal[mid] = full_path[-1]
+        elif is_oscillating or memory.stuck_turns.get(mid, 0) >= 3:
             memory.locked_goal.pop(mid, None)
             full_path = _choose_inward_path(
                 pos,
