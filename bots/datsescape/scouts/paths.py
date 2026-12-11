@@ -45,10 +45,12 @@ def search(
     target: Vec2 | None = None,
     max_dist: float = float("inf"),
     max_expansions: int = 30000,
+    weight: float = 1.0,
 ) -> SearchResult:
     """A* к target (если задан) или Дейкстра по всем клеткам в пределах max_dist.
 
     Стоимость входа в клетку = cost(cell) (>= 1). Стартовая клетка не оценивается.
+    weight > 1 — взвешенный (жадный) A*: быстрее в тумане, путь чуть длиннее.
     """
     res = SearchResult(start)
     best_h = manhattan(start, target) if target is not None else 0
@@ -76,6 +78,6 @@ def search(
                 continue
             res.dist[nxt] = ng
             res.parent[nxt] = cur
-            f = ng + (manhattan(nxt, target) if target is not None else 0)
+            f = ng + (weight * manhattan(nxt, target) if target is not None else 0)
             heapq.heappush(heap, (f, ng, nxt))
     return res

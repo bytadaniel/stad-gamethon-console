@@ -12,7 +12,6 @@ MapMemory (planner.py) хранит клетки/стены/лут в преде
 from __future__ import annotations
 
 import json
-import math
 import os
 from pathlib import Path
 from typing import Any
@@ -104,13 +103,20 @@ class Knowledge:
 
     # ------------------------------------------------------------------ geometry
     @property
-    def center(self) -> Vec2:
-        c = self.size // 2
-        return (c, c)
+    def size(self) -> int:
+        return self._size
+
+    @size.setter
+    def size(self, v: int) -> None:
+        self._size = v
+        c = v // 2
+        self.center: Vec2 = (c, c)
+        self._disc_r2 = max(0, c - 3) ** 2
 
     def in_disc(self, c: Vec2) -> bool:
-        cx, cy = self.center
-        return 0 <= c[0] < self.size and 0 <= c[1] < self.size and math.hypot(c[0] - cx, c[1] - cy) <= cx - 3
+        dx = c[0] - self.center[0]
+        dy = c[1] - self.center[1]
+        return dx * dx + dy * dy <= self._disc_r2
 
     def is_exit_pad(self, c: Vec2) -> bool:
         cx, cy = self.center

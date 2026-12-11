@@ -45,6 +45,7 @@ class ScoutsStrategy:
         self.k = Knowledge(self.cfg, persist_path)
         self.roles: dict[str, str] = {}
         self.goals: dict[str, list[int]] = {}
+        self.probe_cache: dict[str, tuple[list[Vec2], int]] = {}  # mid -> (путь, ход расчёта)
 
     # ================================================================= entry
     def plan(self, state: dict[str, Any], memory: MapMemory) -> tuple[dict[str, Any], dict[str, list[list[int]]]]:
@@ -84,6 +85,8 @@ class ScoutsStrategy:
             default=None,
         )
         self.turns_left = self.cfg.round_turns - turn
+        n_probes = sum(1 for r in self.roles.values() if r == PROBE)
+        self.probe_budget = max(3000, self.cfg.search_expansions // max(1, n_probes))
 
         commands: list[dict[str, Any]] = []
         bot_paths: dict[str, list[list[int]]] = {}
@@ -164,9 +167,7 @@ class ScoutsStrategy:
         cmd = self._go_loot(m, res, max_dist=14, coins_ok=True)
         if cmd is not None:
             return cmd
-        if self.k.expedition_turn >= self.cfg.spawn_loot_turns - 3:
-            return self._advance(m, self._safe_search(m))
-        return None
+        return self._advance(m, self._safe_search(m))
 
     def _probe(self, m: dict[str, Any]) -> dict[str, Any] | None:
         k = self.k
@@ -188,12 +189,32 @@ class ScoutsStrategy:
             if cmd is not None:
                 return cmd
 
-        res = search(pos, self._probe_cost(mid), target=k.center, max_expansions=self.cfg.search_expansions)
-        goal = k.center if k.center in res.dist else res.best
-        path = res.path_to(goal)
-        self.goals[mid] = list(goal)
+        cost = self._probe_cost(mid)
+        path = self._cached_probe_path(mid, pos, cost)
+        if path is None:
+            res = search(pos, cost, target=k.center, max_expansions=self.probe_budget, weight=1.5)
+            goal = k.center if k.center in res.dist else res.best
+            path = res.path_to(goal)
+            self.probe_cache[mid] = (path, k.turn)
+        if path:
+            self.goals[mid] = list(path[-1])
         self.probe_cells.update(path)
         return self._follow(m, path, forbid_end=self._probe_forbid)
+
+    def _cached_probe_path(self, mid: str, pos: Vec2, cost) -> list[Vec2] | None:
+        """Остаток прошлого пути зонда, если он свежий и всё ещё проходим."""
+        cached = self.probe_cache.get(mid)
+        if cached is None:
+            return None
+        path, made = cached
+        if self.k.turn - made > 4 or pos not in path:
+            return None
+        rest = path[path.index(pos) + 1 :]
+        if len(rest) < 8:
+            return None
+        if any(cost(c) is None or c in self.sweep_hard for c in rest):
+            return None
+        return rest
 
     def _carrier(self, m: dict[str, Any]) -> dict[str, Any] | None:
         k = self.k
@@ -256,26 +277,32 @@ class ScoutsStrategy:
     def _probe_cost(self, mid: str) -> Callable[[Vec2], Optional[float]]:
         k = self.k
         trail = set(self.k.trails.get(mid, ())) if k.stalled else set()
+        walls, spawn_blocks, hatches, teleports = k.walls, k.spawn_blocks, k.hatches, k.teleports
+        safe, floor, rails, in_disc = k.safe, k.floor, k.rails, k.in_disc
+        hard, soft, probe_cells = self.sweep_hard, self.sweep_soft, self.probe_cells
+        coin_cells = set(self.memory.coins) | {
+            c for c, (key, raw) in self.memory.equipment.items() if key == "bags" and int(raw.get("coins", 1) or 0) > 0
+        }
 
         def cost(c: Vec2) -> Optional[float]:
-            if k.is_blocked(c) or k.is_trap(c):
+            if c in walls or c in spawn_blocks or c in hatches or c in teleports:
                 return None
-            if c in self.sweep_hard:
+            if c in hard:
                 return 60.0
-            if c in k.safe:
+            if c in safe:
                 base = 1.0
-            elif c in k.floor:
+            elif c in floor:
                 # Монеты по пути проверяем проходом насквозь — потом их заберёт носильщик.
-                base = 0.9 if self._has_coins(c) else 1.3
+                base = 0.9 if c in coin_cells else 1.3
             else:
-                if not k.in_disc(c):
+                if not in_disc(c):
                     return None
                 base = 1.6  # туман
-            if c in self.sweep_soft:
+            if c in soft:
                 base += 6.0
-            if c in k.rails:
+            if c in rails:
                 base += 2.0
-            if c in self.probe_cells:
+            if c in probe_cells:
                 base += 1.5  # разводим зонды по разным коридорам
             if c in trail:
                 base += 2.0
@@ -395,16 +422,20 @@ class ScoutsStrategy:
         mid = str(m["id"])
         pos = self.positions[mid]
         if pos in self.sweep_hard:
-            for dx, dy in STEPS:
-                n = (pos[0] + dx, pos[1] + dy)
-                if (
-                    n not in self.sweep_hard
-                    and not k.is_blocked(n)
-                    and not k.is_trap(n)
-                    and n in k.floor
-                    and n not in self.reserved_ends
-                ):
-                    return {"id": mid, "path": [list(n)]}
+            # Уходим с линии шара. Сначала на проверенную клетку; непроверенная
+            # (возможный люк, 50 HP) лучше верного попадания шара (75 HP).
+            options = [
+                n
+                for n in ((pos[0] + dx, pos[1] + dy) for dx, dy in STEPS)
+                if n not in self.sweep_hard
+                and not k.is_blocked(n)
+                and not k.is_trap(n)
+                and n in k.floor
+                and n not in self.reserved_ends
+            ]
+            options.sort(key=lambda n: not k.is_safe(n))
+            if options:
+                return {"id": mid, "path": [list(options[0])]}
         face = str(m.get("facing", ""))
         want = None
         for dx, dy in STEPS:
