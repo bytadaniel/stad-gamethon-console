@@ -124,12 +124,28 @@ def analyze_stats(stats_resp: dict[str, Any], team_name: str = "") -> dict[str, 
             for i, p in enumerate(players, start=1)
         ]
         our_realm = next((rp for rp in realm_players if rp["is_us"]), None)
+        rm_leader = float(realm_players[0]["score"]) if realm_players else 0.0
+        rm_gap_leader = None
+        rm_gap_above = None
+        rm_above = None
+        if our_realm is not None:
+            rm_gap_leader = round(rm_leader - float(our_realm["score"]), 1)
+            idx_rm = our_realm["rank"] - 1
+            if idx_rm > 0:
+                ab = realm_players[idx_rm - 1]
+                rm_above = ab["player"]
+                rm_gap_above = round(float(ab["score"]) - float(our_realm["score"]), 1)
         realms_out.append(
             {
                 "realm": r.get("realm") or key,
                 "game": r.get("game", ""),
                 "startedAt": r.get("startedAt", ""),
                 "our_entry": our_realm,
+                "players_count": len(realm_players),
+                "leader_score": rm_leader,
+                "gap_to_leader": rm_gap_leader,
+                "gap_to_above": rm_gap_above,
+                "above_player": rm_above,
                 "players": realm_players,
             }
         )

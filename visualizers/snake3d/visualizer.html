@@ -143,6 +143,19 @@
       <canvas id="view3d"></canvas>
     </div>
     <div class="sidebar">
+      <div class="snake-card" id="standingCard" style="margin-bottom:12px; display:none;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span class="stat-label" id="stRealm">Round Standing</span>
+          <span class="sub" id="stCountdown"></span>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:baseline; margin-top:4px;">
+          <strong style="font-size:20px; color:#93c5fd;" id="stRank">—</strong>
+          <strong style="font-size:17px; color:#4ade80;" id="stScore">—</strong>
+        </div>
+        <div class="sub" id="stGapAbove"></div>
+        <div class="sub" id="stGapLeader"></div>
+      </div>
+
       <div class="stat-grid">
         <div class="stat-box"><div class="stat-label">Turn</div><div class="stat-val" id="valTurn">—</div></div>
         <div class="stat-box"><div class="stat-label">Points</div><div class="stat-val" id="valPoints">—</div></div>
@@ -257,6 +270,7 @@ function onFileChange(path) {
   selectedFile = path;
   curIndex = 0;
   fetchFrame(mode === "live" ? -1 : 0);
+  fetchStanding();
 }
 
 async function loadFiles(keepSelection = false) {
@@ -279,7 +293,42 @@ async function loadFiles(keepSelection = false) {
     selectedFile = files[0].path;
     sel.value = selectedFile;
     fetchFrame(mode === "live" ? -1 : 0);
+    fetchStanding();
   }
+}
+
+async function fetchStanding() {
+  try {
+    const res = await fetch(`api/round_standing?file=${encodeURIComponent(selectedFile || "")}`);
+    if (!res.ok) return;
+    const d = await res.json();
+    const card = document.getElementById("standingCard");
+    if (!d.available) {
+      card.style.display = "none";
+      return;
+    }
+    card.style.display = "block";
+    document.getElementById("stRealm").textContent = d.realm || "Round Standing";
+    document.getElementById("stRank").textContent = d.our_rank ? `#${d.our_rank} / ${d.total_players}` : "Unranked";
+    document.getElementById("stScore").textContent = d.our_score !== null && d.our_score !== undefined
+      ? `${Number(d.our_score).toLocaleString("en-US")} pts`
+      : "—";
+    document.getElementById("stGapAbove").textContent =
+      d.gap_to_above !== null && d.gap_to_above !== undefined
+        ? `+${Number(d.gap_to_above).toLocaleString("en-US")} pts to overtake ${d.above_player}`
+        : (d.our_rank === 1 ? "Leading this round" : "");
+    document.getElementById("stGapLeader").textContent =
+      d.gap_to_leader !== null && d.gap_to_leader !== undefined && d.gap_to_leader > 0
+        ? `-${Number(d.gap_to_leader).toLocaleString("en-US")} pts behind #1`
+        : "";
+    if (d.seconds_to_end !== null && d.seconds_to_end !== undefined) {
+      const m = Math.floor(d.seconds_to_end / 60);
+      const s = String(d.seconds_to_end % 60).padStart(2, "0");
+      document.getElementById("stCountdown").textContent = `Ends ${m}:${s}`;
+    } else {
+      document.getElementById("stCountdown").textContent = "";
+    }
+  } catch (_) {}
 }
 
 async function fetchFrame(index) {
@@ -450,6 +499,7 @@ setInterval(() => {
     fetchFrame(-1);
   }
 }, 1000);
+setInterval(fetchStanding, 5000);
 </script>
 </body>
 </html>

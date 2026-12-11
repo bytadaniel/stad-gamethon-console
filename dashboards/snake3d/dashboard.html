@@ -54,11 +54,11 @@
     /* Hero Row: Round Clock + Team Standing */
     .hero-grid {
       display: grid;
-      grid-template-columns: 1.25fr 1fr;
+      grid-template-columns: 1.15fr 1fr 1fr;
       gap: 14px;
       margin-bottom: 16px;
     }
-    @media (max-width: 960px) { .hero-grid { grid-template-columns: 1fr; } }
+    @media (max-width: 1120px) { .hero-grid { grid-template-columns: 1fr; } }
 
     .hero-card {
       background: var(--panel);
@@ -259,8 +259,26 @@
 
     <div class="hero-card">
       <div class="hero-top">
-        <span class="sub" style="text-transform:uppercase; letter-spacing:0.04em;">Team Standing</span>
+        <span class="sub" style="text-transform:uppercase; letter-spacing:0.04em;">Current Round Standing</span>
         <span class="sub" id="realmStandingNote">—</span>
+      </div>
+      <div class="standing-main">
+        <div>
+          <div class="rank-big" id="realmRank">—</div>
+          <div class="sub" id="realmGapAbove">—</div>
+        </div>
+        <div>
+          <div class="score-big" id="realmScore">—</div>
+          <div class="sub" style="text-align:right" id="realmGapLeader">—</div>
+        </div>
+      </div>
+      <div class="chips" id="realmChips"></div>
+    </div>
+
+    <div class="hero-card">
+      <div class="hero-top">
+        <span class="sub" style="text-transform:uppercase; letter-spacing:0.04em;">Total Standing</span>
+        <span class="sub" id="totalStandingNote">Tournament</span>
       </div>
       <div class="standing-main">
         <div>
@@ -454,14 +472,32 @@ async function loadOverview(force = false) {
     }
     document.getElementById("teamChips").innerHTML = chips.join("");
 
-    // Latest Realm
+    // Latest Realm Standing Card + Table
     const realms = st.realms || [];
     const latest = realms[0];
     if (latest) {
       document.getElementById("latestRealmName").textContent = `${latest.realm} (${fmtLocalTime(latest.startedAt)})`;
-      document.getElementById("realmStandingNote").textContent = latest.our_entry
-        ? `Current realm: #${latest.our_entry.rank} (${fmtNum(latest.our_entry.score)} pts)`
-        : "Not in latest realm";
+      document.getElementById("realmStandingNote").textContent = latest.realm;
+      const ur = latest.our_entry;
+      document.getElementById("realmRank").textContent = ur ? `#${ur.rank} / ${latest.players_count}` : "Unranked";
+      document.getElementById("realmScore").textContent = ur ? `${fmtNum(ur.score)} pts` : "—";
+      document.getElementById("realmGapAbove").textContent =
+        latest.gap_to_above !== null && latest.gap_to_above !== undefined
+          ? `+${fmtNum(latest.gap_to_above)} pts to overtake ${latest.above_player}`
+          : (ur && ur.rank === 1 ? "Leading this round" : "—");
+      document.getElementById("realmGapLeader").textContent =
+        latest.gap_to_leader !== null && latest.gap_to_leader !== undefined
+          ? (latest.gap_to_leader === 0 ? "Top 1 in round" : `-${fmtNum(latest.gap_to_leader)} pts behind #1`)
+          : "—";
+      const rChips = [];
+      if (ur) {
+        rChips.push(`<span class="chip">Attempts: <b>${ur.attempt}</b></span>`);
+        for (const [k, v] of Object.entries(ur.counters || {})) {
+          rChips.push(`<span class="chip">${k}: <b>${fmtNum(v)}</b></span>`);
+        }
+      }
+      document.getElementById("realmChips").innerHTML = rChips.join("");
+
       const maxRm = Math.max(1, ...(latest.players || []).map(p => Number(p.score || 0)));
       document.getElementById("latestRealmTbody").innerHTML = (latest.players || []).map(p => `
         <tr class="${p.is_us ? "us" : ""}">
@@ -479,6 +515,11 @@ async function loadOverview(force = false) {
     } else {
       document.getElementById("latestRealmName").textContent = "None";
       document.getElementById("realmStandingNote").textContent = "—";
+      document.getElementById("realmRank").textContent = "—";
+      document.getElementById("realmScore").textContent = "—";
+      document.getElementById("realmGapAbove").textContent = "—";
+      document.getElementById("realmGapLeader").textContent = "—";
+      document.getElementById("realmChips").innerHTML = "";
       document.getElementById("latestRealmTbody").innerHTML = '<tr><td colspan="4" class="sub">No active realms</td></tr>';
     }
 

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import gzip
+import http.client
 import json
 import os
 import threading
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -152,7 +156,131 @@ def get_frame_payload(file_path: Path, index: int) -> dict[str, Any]:
     return _FRAME_CACHE.get_frame(file_path, index)
 
 
-def make_handler(logs_dir: Path) -> type[BaseHTTPRequestHandler]:
+class RoundStandingClient:
+    """Кэширующий клиент для получения места и отрывов команды в текущем раунде (/stats + /api/rounds)."""
+
+    def __init__(self, host: str, token: str, team_name: str, cache_sec: float = 5.0) -> None:
+        self.host_url = host.strip().rstrip("/")
+        parsed = urllib.parse.urlparse(self.host_url)
+        self.scheme = parsed.scheme or "https"
+        self.netloc = parsed.netloc
+        self.base_path = parsed.path.rstrip("/")
+        self.token = token.strip()
+        self.team_name = team_name.strip()
+        self.cache_sec = max(2.0, cache_sec)
+        self._lock = threading.Lock()
+        self._cached_at = 0.0
+        self._cached_stats: dict[str, Any] | None = None
+        self._cached_rounds: dict[str, Any] | None = None
+
+    def _get_json(self, path: str) -> Any:
+        headers = {"Accept-Encoding": "gzip, deflate", "Connection": "close"}
+        if self.token:
+            headers["X-Auth-Token"] = self.token
+        conn = (
+            http.client.HTTPSConnection(self.netloc, timeout=5.0)
+            if self.scheme == "https"
+            else http.client.HTTPConnection(self.netloc, timeout=5.0)
+        )
+        try:
+            conn.request("GET", f"{self.base_path}{path}", headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status >= 400:
+                raise RuntimeError(f"HTTP {resp.status}")
+            enc = (resp.getheader("Content-Encoding") or "").lower()
+            if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            return json.loads(raw.decode("utf-8"))
+        finally:
+            conn.close()
+
+    def get_standing(self, file_hint: str = "") -> dict[str, Any]:
+        if not self.netloc:
+            return {"available": False}
+        with self._lock:
+            now = time.monotonic()
+            if self._cached_stats is None or (now - self._cached_at) >= self.cache_sec:
+                try:
+                    self._cached_stats = self._get_json("/stats")
+                except Exception:
+                    pass
+                try:
+                    self._cached_rounds = self._get_json("/api/rounds")
+                except Exception:
+                    pass
+                self._cached_at = time.monotonic()
+            stats_raw = self._cached_stats
+            rounds_raw = self._cached_rounds
+
+        if not stats_raw:
+            return {"available": False}
+
+        realms_raw = stats_raw.get("realms") or {}
+        realms_list = []
+        for k, r in realms_raw.items():
+            rname = str(r.get("realm") or k)
+            players = list(r.get("players") or [])
+            players.sort(key=lambda p: float(p.get("score", 0)), reverse=True)
+            realms_list.append({"realm": rname, "startedAt": str(r.get("startedAt", "")), "players": players})
+        realms_list.sort(key=lambda x: x["startedAt"], reverse=True)
+
+        chosen = None
+        if file_hint:
+            stem = Path(file_hint).stem.lower()
+            chosen = next((rm for rm in realms_list if rm["realm"].lower() in stem), None)
+        if chosen is None and realms_list:
+            chosen = realms_list[0]
+
+        if chosen is None:
+            return {"available": False}
+
+        players = chosen["players"]
+        target_lower = self.team_name.lower()
+        our_rank = None
+        our_score = None
+        for idx, p in enumerate(players, start=1):
+            if target_lower and str(p.get("player", "")).lower() == target_lower:
+                our_rank = idx
+                our_score = float(p.get("score", 0))
+                break
+
+        leader_score = float(players[0].get("score", 0)) if players else 0.0
+        gap_to_leader = round(leader_score - our_score, 1) if our_score is not None else None
+        gap_to_above = None
+        above_player = None
+        if our_rank is not None and our_rank > 1 and our_score is not None:
+            above = players[our_rank - 2]
+            above_player = str(above.get("player", ""))
+            gap_to_above = round(float(above.get("score", 0)) - our_score, 1)
+
+        seconds_to_end = None
+        if rounds_raw:
+            now_s = str(rounds_raw.get("now", ""))
+            now_dt = dt.datetime.fromisoformat(now_s.replace("Z", "+00:00")) if now_s else dt.datetime.now(dt.timezone.utc)
+            for rnd in rounds_raw.get("rounds") or []:
+                if str(rnd.get("status", "")).lower() == "active":
+                    end_s = str(rnd.get("endAt", ""))
+                    if end_s:
+                        end_dt = dt.datetime.fromisoformat(end_s.replace("Z", "+00:00"))
+                        seconds_to_end = max(0, int((end_dt - now_dt).total_seconds()))
+                    break
+
+        return {
+            "available": True,
+            "realm": chosen["realm"],
+            "our_rank": our_rank,
+            "total_players": len(players),
+            "our_score": our_score,
+            "leader_score": leader_score,
+            "gap_to_leader": gap_to_leader,
+            "gap_to_above": gap_to_above,
+            "above_player": above_player,
+            "seconds_to_end": seconds_to_end,
+        }
+
+
+def make_handler(logs_dir: Path, standing_client: RoundStandingClient | None = None) -> type[BaseHTTPRequestHandler]:
     class VisualizerHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -185,6 +313,13 @@ def make_handler(logs_dir: Path) -> type[BaseHTTPRequestHandler]:
 
             if parsed.path == "/api/files":
                 self._send_json(HTTPStatus.OK, {"files": list_jsonl_files(logs_dir)})
+                return
+
+            if parsed.path == "/api/round_standing":
+                qs = urllib.parse.parse_qs(parsed.query)
+                file_arg = qs.get("file", [""])[0]
+                data = standing_client.get_standing(file_arg) if standing_client else {"available": False}
+                self._send_json(HTTPStatus.OK, data)
                 return
 
             if parsed.path == "/api/frame":
@@ -223,7 +358,8 @@ def main() -> None:
     args, _ = parser.parse_known_args()
 
     logs_dir = Path(args.logs_dir)
-    server = ThreadingHTTPServer((args.bind, args.port), make_handler(logs_dir))
+    standing_client = RoundStandingClient(args.host, args.token, args.team_name) if args.host else None
+    server = ThreadingHTTPServer((args.bind, args.port), make_handler(logs_dir, standing_client))
     print(f"[Snake3D Visualizer] listening on http://{args.bind}:{args.port} logs={logs_dir}", flush=True)
     server.serve_forever()
 
