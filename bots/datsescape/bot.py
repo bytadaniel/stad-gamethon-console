@@ -130,6 +130,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--output", default=os.environ.get("BOT_OUTPUT", "logs/datsescape/datsescape_bot.jsonl"))
     p.add_argument("--max-rps", type=float, default=2.5)
     p.add_argument("--once", action="store_true")
+    p.add_argument("--strategy", choices=("main", "scouts"), default=os.environ.get("BOT_STRATEGY", "main"))
     return p.parse_args(argv)
 
 
@@ -162,10 +163,15 @@ def run_bot(args: argparse.Namespace) -> None:
     limiter = RateLimiter(args.max_rps)
     memory = MapMemory()
     out_path = Path(args.output)
+    plan_fn, extra_log = plan_moves_with_paths, dict
+    if args.strategy == "scouts":
+        from scouts import make_strategy
+
+        plan_fn, extra_log = make_strategy(args.output)
     last_acted_turn: int | None = None
     last_round_id: str = ""
 
-    print(f"[DatsEscape Bot] host={args.host} output={out_path} max_rps={args.max_rps}", flush=True)
+    print(f"[DatsEscape Bot] host={args.host} output={out_path} max_rps={args.max_rps} strategy={args.strategy}", flush=True)
 
     while True:
         try:
@@ -197,7 +203,7 @@ def run_bot(args: argparse.Namespace) -> None:
                 continue
 
             t0 = time.monotonic()
-            cmd_payload, bot_paths = plan_moves_with_paths(arena, memory)
+            cmd_payload, bot_paths = plan_fn(arena, memory)
             calc_ms = (time.monotonic() - t0) * 1000.0
 
             if cmd_payload.get("mice"):
@@ -211,6 +217,7 @@ def run_bot(args: argparse.Namespace) -> None:
             state_for_log["bot_paths"] = bot_paths
             state_for_log["bot_roles"] = dict(memory.mouse_roles)
             state_for_log["bot_generation"] = memory.generation
+            state_for_log.update(extra_log())
             append_jsonl(out_path, state_for_log)
             if isinstance(turn_no, int):
                 last_acted_turn = turn_no

@@ -1,0 +1,460 @@
+"""Память стратегии «зонды и носильщики» поверх общей MapMemory.
+
+MapMemory (planner.py) хранит клетки/стены/лут в пределах раунда; её мы не меняем.
+Здесь то, чего ей не хватает (см. docs/scouts_shared_changes.md):
+- безопасный слой: клетки, по которым наша мышь прошла без ловушки, + зона у спавна;
+- люки и телепорты по moves[].reason с позицией из moves[].position;
+- рельсы и прогноз шаров (6 клеток за ход, отскок от стены), «призраки» вне обзора;
+- походы: начало, потери, эвакуации, застревание фронта;
+- сохранение между раундами (карта и люки по логам одинаковы во всех раундах).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+from .config import ScoutsConfig
+from .paths import STEPS, Vec2, manhattan
+
+DIRS: dict[str, Vec2] = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
+DEFAULT_SIZE = 911
+MAX_HP = 100
+
+
+def pt(raw: Any) -> Vec2 | None:
+    if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        try:
+            return (int(raw[0]), int(raw[1]))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def mouse_coins(m: dict[str, Any]) -> int:
+    p = m.get("pocket") or {}
+    return int(p.get("coins", 0) or 0) if isinstance(p, dict) else 0
+
+
+def mouse_cheese(m: dict[str, Any]) -> int:
+    p = m.get("pocket") or {}
+    return int(p.get("cheese", 0) or 0) if isinstance(p, dict) else 0
+
+
+def mouse_eq(m: dict[str, Any], key: str) -> int:
+    eq = m.get("equipment") or {}
+    return int(eq.get(key, 0) or 0) if isinstance(eq, dict) else 0
+
+
+def pocket_caps(m: dict[str, Any]) -> tuple[int, int]:
+    bonus = 2 if mouse_eq(m, "belt") > 0 else 0
+    return 5 + bonus, 2 + bonus
+
+
+class Ball:
+    __slots__ = ("pos", "facing", "active", "turn")
+
+    def __init__(self, pos: Vec2, facing: Vec2, active: bool, turn: int) -> None:
+        self.pos = pos
+        self.facing = facing
+        self.active = active
+        self.turn = turn
+
+
+class Knowledge:
+    def __init__(self, cfg: ScoutsConfig, persist_path: Path | None = None) -> None:
+        self.cfg = cfg
+        self.persist_path = persist_path
+        # --- постоянное (переживает раунд) ---
+        self.size = DEFAULT_SIZE
+        self.walls: set[Vec2] = set()
+        self.floor: set[Vec2] = set()
+        self.safe: set[Vec2] = set()          # пройдено нашей мышью без ловушки
+        self.hatches: set[Vec2] = set()
+        self.teleports: set[Vec2] = set()
+        self.rails: set[Vec2] = set()
+        self.spawn_blocks: set[Vec2] = set()  # вход в чужой спавн (reason=spawn)
+        self.spawns: list[Vec2] = []
+        # --- в пределах раунда ---
+        self.round_id = ""
+        self.turn = 0
+        self.conflicts = 0
+        self.balls: list[Ball] = []           # видимые сейчас + призраки
+        self._prev_sweeps: list[set[Vec2]] = []
+        self.prev_mice: dict[str, dict[str, Any]] = {}
+        self.sent_paths: dict[str, list[Vec2]] = {}
+        self.trails: dict[str, list[Vec2]] = {}
+        # --- поход ---
+        self.expedition = 0
+        self.exp_start_turn = 0
+        self.exp_spawn: Vec2 | None = None
+        self.exp_losses = 0
+        self.exp_evacuated = 0
+        self.exp_best_d = 10**9
+        self.exp_best_turn = 0
+        self.total_losses = 0
+        self.total_evacuated = 0
+        self.events: list[dict[str, Any]] = []  # события хода для лога (scouts_events)
+        self._dirty = False
+        self._last_save_turn = -1
+        self.load()
+
+    # ------------------------------------------------------------------ geometry
+    @property
+    def center(self) -> Vec2:
+        c = self.size // 2
+        return (c, c)
+
+    def in_disc(self, c: Vec2) -> bool:
+        cx, cy = self.center
+        return 0 <= c[0] < self.size and 0 <= c[1] < self.size and math.hypot(c[0] - cx, c[1] - cy) <= cx - 3
+
+    def is_exit_pad(self, c: Vec2) -> bool:
+        cx, cy = self.center
+        return abs(c[0] - cx) <= self.cfg.exit_radius and abs(c[1] - cy) <= self.cfg.exit_radius
+
+    def is_blocked(self, c: Vec2) -> bool:
+        return c in self.walls or c in self.spawn_blocks
+
+    def is_trap(self, c: Vec2) -> bool:
+        return c in self.hatches or c in self.teleports
+
+    def near_spawn(self, c: Vec2) -> bool:
+        r = self.cfg.spawn_safe_radius
+        return any(manhattan(c, s) <= r for s in self.spawns)
+
+    def is_safe(self, c: Vec2) -> bool:
+        """Безопасный слой: проходимо и без известных/возможных скрытых ловушек."""
+        if self.is_blocked(c) or self.is_trap(c):
+            return False
+        if c in self.safe:
+            return True
+        if c in self.floor and (self.near_spawn(c) or self.is_exit_pad(c)):
+            return True
+        return False
+
+    def dist_to_center(self, c: Vec2) -> int:
+        return manhattan(c, self.center)
+
+    # ------------------------------------------------------------------ update
+    def update(self, state: dict[str, Any]) -> None:
+        self.events = []
+        rid = str(state.get("roundId", ""))
+        self.turn = int(state.get("turnNo") or 0)
+        if rid and rid != self.round_id:
+            self._new_round(rid)
+        size = pt(state.get("size"))
+        if size is not None and size[0] > 10:
+            self.size = size[0]
+
+        self._merge_terrain(state)
+        mice = {str(m.get("id")): m for m in (state.get("mice") or ()) if m.get("id") and pt(m.get("position"))}
+        self._process_moves(state, mice)
+        self._track_expedition(mice)
+        for mid, m in mice.items():
+            p = pt(m.get("position"))
+            if p is not None and not self.is_trap(p):
+                self._mark_safe([p])
+            tr = self.trails.setdefault(mid, [])
+            tr.append(p)
+            del tr[:-16]
+        self._update_balls(state)
+        self.prev_mice = {
+            mid: {"pos": pt(m.get("position")), "hp": int(m.get("hp") or 0), "coins": mouse_coins(m)}
+            for mid, m in mice.items()
+        }
+        self.maybe_save()
+
+    def _new_round(self, rid: str) -> None:
+        if self.round_id:
+            self.save(force=True)
+        self.round_id = rid
+        self.conflicts = 0
+        self.balls = []
+        self.prev_mice = {}
+        self.sent_paths = {}
+        self.trails = {}
+        self.expedition = 0
+        self.exp_spawn = None
+        self.exp_losses = 0
+        self.exp_evacuated = 0
+        self.total_losses = 0
+        self.total_evacuated = 0
+
+    def _merge_terrain(self, state: dict[str, Any]) -> None:
+        new_walls = {p for p in map(pt, state.get("walls") or ()) if p is not None}
+        new_floor = {p for p in map(pt, state.get("cells") or ()) if p is not None}
+        # Сверяем с сохранённой картой: если карта в новом раунде другая — забываем её.
+        clash = len(new_walls & self.floor) + len(new_floor & self.walls)
+        if clash:
+            self.conflicts += clash
+            if self.conflicts > 30:
+                self._forget_map()
+            else:
+                self.floor -= new_walls
+                self.walls -= new_floor
+                self.safe -= new_walls
+        self.walls |= new_walls
+        self.floor |= new_floor
+
+    def _forget_map(self) -> None:
+        self.walls.clear()
+        self.floor.clear()
+        self.safe.clear()
+        self.hatches.clear()
+        self.teleports.clear()
+        self.rails.clear()
+        self.spawn_blocks.clear()
+        self.spawns.clear()
+        self.conflicts = 0
+        self.events.append({"type": "map_reset"})
+
+    def _mark_safe(self, cells: list[Vec2]) -> None:
+        for c in cells:
+            if c not in self.safe and not self.is_trap(c) and not self.is_blocked(c):
+                self.safe.add(c)
+                self._dirty = True
+
+    def _process_moves(self, state: dict[str, Any], mice: dict[str, dict[str, Any]]) -> None:
+        ball_hit_ids = {
+            str(ev.get("mouseId"))
+            for ev in (state.get("trapEvents") or ())
+            if isinstance(ev, dict) and str(ev.get("type", "ball")) == "ball"
+        }
+        for mv in state.get("moves") or ():
+            if not isinstance(mv, dict):
+                continue
+            mid = str(mv.get("mouseId", ""))
+            path = self.sent_paths.get(mid) or []
+            if str(mv.get("action", "move")) != "move" or not path:
+                continue
+            steps = max(0, min(int(mv.get("steps") or 0), len(path)))
+            reason = mv.get("reason")
+            mpos = pt(mv.get("position"))
+            if not reason:
+                self._mark_safe(path[:steps])
+            elif reason in ("wall", "spawn"):
+                self._mark_safe(path[:steps])
+                if steps < len(path):
+                    blk = path[steps]
+                    if reason == "wall":
+                        self.walls.add(blk)
+                        self.floor.discard(blk)
+                        self.safe.discard(blk)
+                    else:
+                        self.spawn_blocks.add(blk)
+                    self._dirty = True
+            elif reason == "collision":
+                self._mark_safe(path[:steps])
+            elif reason == "trap":
+                prev = self.prev_mice.get(mid) or {}
+                prev_hp = int(prev.get("hp") or MAX_HP)
+                cur = mice.get(mid)
+                drop = prev_hp - int(cur.get("hp") or 0) if cur else prev_hp
+                is_ball = mid in ball_hit_ids or (cur is not None and drop >= 65) or (
+                    cur is None and self._ball_could_hit(path[: steps + 1])
+                )
+                if is_ball:
+                    self._mark_safe(path[:steps])
+                    self.events.append({"type": "ball_hit", "mouse": mid, "pos": list(mpos or path[0])})
+                    continue
+                hatch = mpos if mpos is not None else path[max(0, steps - 1)]
+                self.hatches.add(hatch)
+                self.safe.discard(hatch)
+                self._dirty = True
+                idx = path.index(hatch) if hatch in path else steps
+                self._mark_safe(path[:idx])
+                self.events.append({"type": "hatch", "mouse": mid, "pos": list(hatch)})
+            elif reason == "teleport":
+                # Клетка телепорта — последняя пройденная клетка пути (steps её учитывает).
+                tp = path[steps - 1] if steps >= 1 else path[0]
+                self.teleports.add(tp)
+                self.safe.discard(tp)
+                self._dirty = True
+                self._mark_safe(path[: max(0, steps - 1)])
+                self.events.append({"type": "teleport", "mouse": mid, "pos": list(tp)})
+
+    def _ball_could_hit(self, cells: list[Vec2]) -> bool:
+        cs = set(cells)
+        return any(cs & sweep for sweep in self._prev_sweeps)
+
+    def _track_expedition(self, mice: dict[str, dict[str, Any]]) -> None:
+        # Пропавшие с прошлого хода мыши: эвакуация (были у выхода/шли в него) или потеря.
+        for mid, prev in self.prev_mice.items():
+            if mid in mice:
+                continue
+            last_path = self.sent_paths.get(mid) or []
+            went_exit = any(self.is_exit_pad(c) for c in last_path[-1:]) or (
+                prev.get("pos") is not None and self.is_exit_pad(prev["pos"])
+            )
+            if went_exit:
+                self.exp_evacuated += 1
+                self.total_evacuated += 1
+                self._mark_safe(last_path)
+                self.events.append({"type": "evacuated", "mouse": mid, "coins": prev.get("coins", 0)})
+            else:
+                self.exp_losses += 1
+                self.total_losses += 1
+                self.events.append(
+                    {"type": "lost", "mouse": mid, "coins": prev.get("coins", 0), "pos": list(prev.get("pos") or ())}
+                )
+        if mice and not self.prev_mice:
+            self.expedition += 1
+            self.exp_start_turn = self.turn
+            self.exp_losses = 0
+            self.exp_evacuated = 0
+            pts = [pt(m.get("position")) for m in mice.values()]
+            sx = sum(p[0] for p in pts) // len(pts)
+            sy = sum(p[1] for p in pts) // len(pts)
+            fresh = all(manhattan(p, (sx, sy)) <= 6 for p in pts) and all(
+                int(m.get("hp") or 0) >= MAX_HP for m in mice.values()
+            )
+            if fresh:
+                self.exp_spawn = (sx, sy)
+                if all(manhattan(self.exp_spawn, s) > 5 for s in self.spawns):
+                    self.spawns.append(self.exp_spawn)
+                    self._dirty = True
+            else:
+                # Бот перезапущен посреди похода: фаза спавна уже прошла.
+                self.exp_spawn = None
+                self.exp_start_turn = self.turn - 10 * self.cfg.spawn_loot_turns
+            self.exp_best_d = 10**9
+            self.exp_best_turn = self.turn
+            self.events.append({"type": "expedition", "n": self.expedition, "spawn": list(self.exp_spawn or ())})
+        for m in mice.values():
+            d = self.dist_to_center(pt(m.get("position")))
+            if d < self.exp_best_d:
+                self.exp_best_d = d
+                self.exp_best_turn = self.turn
+
+    @property
+    def expedition_turn(self) -> int:
+        return self.turn - self.exp_start_turn
+
+    @property
+    def stalled(self) -> bool:
+        return self.turn - self.exp_best_turn >= self.cfg.stall_turns
+
+    # ------------------------------------------------------------------ balls
+    def _roll(self, pos: Vec2, d: Vec2, steps: int) -> tuple[list[Vec2], Vec2, Vec2]:
+        """Катит шар на steps клеток с отскоком от стен. Возвращает (клетки, позиция, направление)."""
+        cells = [pos]
+        cx, cy = pos
+        dx, dy = d
+        for _ in range(steps):
+            nx, ny = cx + dx, cy + dy
+            if (nx, ny) in self.walls:
+                dx, dy = -dx, -dy
+                nx, ny = cx + dx, cy + dy
+                if (nx, ny) in self.walls:
+                    break
+            cx, cy = nx, ny
+            cells.append((cx, cy))
+        return cells, (cx, cy), (dx, dy)
+
+    def _update_balls(self, state: dict[str, Any]) -> None:
+        seen: list[Ball] = []
+        for t in state.get("traps") or ():
+            if not isinstance(t, dict) or str(t.get("type", "ball")) != "ball":
+                continue
+            p = pt(t.get("position"))
+            d = DIRS.get(str(t.get("facing", "")).lower())
+            if p is None or d is None:
+                continue
+            seen.append(Ball(p, d, bool(t.get("active", True)), self.turn))
+            self.rails.add(p)
+        # Призраки: шары, которые были видны раньше, а сейчас вне обзора.
+        ghosts: list[Ball] = []
+        seen_pos = {b.pos for b in seen}
+        for b in self.balls:
+            age = self.turn - b.turn
+            if age <= 0 or age > self.cfg.ball_ghost_turns:
+                continue
+            _, p, d = self._roll(b.pos, b.facing, self.cfg.ball_speed * age)
+            if p in seen_pos or any(manhattan(p, s) <= 1 for s in seen_pos):
+                continue
+            ghosts.append(b)
+        self.balls = seen + ghosts
+        for b in seen:
+            cells, _, _ = self._roll(b.pos, b.facing, self.cfg.ball_speed * 2)
+            for c in cells:
+                if c not in self.rails:
+                    self.rails.add(c)
+        self._prev_sweeps = [s for s, _ in self.ball_sweeps()]
+
+    def ball_sweeps(self) -> list[tuple[set[Vec2], bool]]:
+        """Клетки, которые каждый шар пройдёт в этот ход (+1 клетка запаса на концах)."""
+        out: list[tuple[set[Vec2], bool]] = []
+        for b in self.balls:
+            age = self.turn - b.turn
+            start, d = b.pos, b.facing
+            if age > 0:
+                _, start, d = self._roll(b.pos, b.facing, self.cfg.ball_speed * age)
+            cells, end, d2 = self._roll(start, d, self.cfg.ball_speed + 1)
+            sweep = set(cells)
+            sweep.add((start[0] - d[0], start[1] - d[1]))
+            out.append((sweep, b.active or age > 0))
+        return out
+
+    # ------------------------------------------------------------------ persistence
+    def maybe_save(self) -> None:
+        if self._dirty and self.turn - self._last_save_turn >= 25:
+            self.save()
+
+    def save(self, force: bool = False) -> None:
+        if not self.cfg.persist or self.persist_path is None or not (self._dirty or force):
+            return
+        data = {
+            "version": 1,
+            "size": self.size,
+            "walls": sorted(self.walls),
+            "floor": sorted(self.floor),
+            "safe": sorted(self.safe),
+            "hatches": sorted(self.hatches),
+            "teleports": sorted(self.teleports),
+            "rails": sorted(self.rails),
+            "spawn_blocks": sorted(self.spawn_blocks),
+            "spawns": self.spawns,
+        }
+        try:
+            self.persist_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.persist_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, self.persist_path)
+            self._dirty = False
+            self._last_save_turn = self.turn
+        except OSError as exc:
+            print(f"[scouts] save failed: {exc}", flush=True)
+
+    def load(self) -> None:
+        if not self.cfg.persist or self.persist_path is None or not self.persist_path.exists():
+            return
+        try:
+            data = json.loads(self.persist_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"[scouts] load failed: {exc}", flush=True)
+            return
+
+        def cells(key: str) -> set[Vec2]:
+            return {(int(c[0]), int(c[1])) for c in data.get(key) or ()}
+
+        self.size = int(data.get("size") or DEFAULT_SIZE)
+        self.walls = cells("walls")
+        self.floor = cells("floor")
+        self.safe = cells("safe")
+        self.hatches = cells("hatches")
+        self.teleports = cells("teleports")
+        self.rails = cells("rails")
+        self.spawn_blocks = cells("spawn_blocks")
+        self.spawns = [(int(s[0]), int(s[1])) for s in data.get("spawns") or ()]
+        print(
+            f"[scouts] loaded map memory: floor={len(self.floor)} safe={len(self.safe)} "
+            f"hatches={len(self.hatches)} teleports={len(self.teleports)}",
+            flush=True,
+        )
+
+    def neighbors(self, c: Vec2) -> list[Vec2]:
+        return [(c[0] + dx, c[1] + dy) for dx, dy in STEPS]

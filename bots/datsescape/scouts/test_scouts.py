@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+BOT_DIR = Path(__file__).resolve().parent.parent
+if str(BOT_DIR) not in sys.path:
+    sys.path.insert(0, str(BOT_DIR))
+
+from planner import MapMemory  # noqa: E402
+from scouts import ScoutsConfig, ScoutsStrategy  # noqa: E402
+from scouts.roles import CARRIER, PROBE, RETREAT, SPAWN_LOOT, MouseInfo, assign_roles  # noqa: E402
+
+SIZE = 41  # центр (20, 20)
+
+
+def mouse(mid, pos, hp=100, coins=0, cheese=0, cap=0, speed=5, facing="right"):
+    return {
+        "id": mid,
+        "position": list(pos),
+        "facing": facing,
+        "hp": hp,
+        "speed": speed,
+        "pocket": {"coins": coins, "cheese": cheese},
+        "equipment": {"boots": 0, "belt": 0, "armor": 0, "cap": cap},
+    }
+
+
+def corridor_state(turn, mice, coins=(), extra=None):
+    """Горизонтальный коридор y=20 от x=2 до центра (20,20), остальное — стены вокруг."""
+    cells = [[x, 20] for x in range(2, 21)]
+    walls = [[x, 19] for x in range(2, 21)] + [[x, 21] for x in range(2, 21)] + [[1, 20]]
+    st = {
+        "roundId": "r1",
+        "turnNo": turn,
+        "size": [SIZE, SIZE],
+        "cells": cells,
+        "walls": walls,
+        "coins": [list(c) for c in coins],
+        "mice": mice,
+    }
+    st.update(extra or {})
+    return st
+
+
+def cfg(**kw):
+    c = ScoutsConfig(persist=0, spawn_loot_turns=0, spawn_safe_radius=1)
+    for k, v in kw.items():
+        setattr(c, k, v)
+    return c
+
+
+class RolesTests(unittest.TestCase):
+    def info(self, mid, hp=100, coins=0, cap=False):
+        return MouseInfo(mid, hp, coins, 0, cap)
+
+    def test_spawn_phase(self):
+        r = assign_roles([self.info("a")], ScoutsConfig(), expedition_turn=0, losses=0)
+        self.assertEqual(r, {"a": SPAWN_LOOT})
+
+    def test_damaged(self):
+        r = assign_roles([self.info("a", hp=50), self.info("b", hp=40, coins=2)], cfg(probes_target=0), 20, 0)
+        self.assertEqual(r, {"a": PROBE, "b": RETREAT})
+
+    def test_probe_choice_order(self):
+        mice = [self.info("rich", coins=3), self.info("poor", coins=1), self.info("cap", coins=4, cap=True)]
+        r = assign_roles(mice, cfg(probes_target=2), 20, 0)
+        self.assertEqual(r["cap"], PROBE)
+        self.assertEqual(r["poor"], PROBE)
+        self.assertEqual(r["rich"], CARRIER)
+
+    def test_loss_budget(self):
+        mice = [self.info("a"), self.info("b", hp=30)]
+        r = assign_roles(mice, cfg(probes_target=2, loss_budget=2), 20, losses=2)
+        self.assertEqual(r, {"a": CARRIER, "b": PROBE})
+
+    def test_sticky_probe(self):
+        mice = [self.info("a"), self.info("b")]
+        r = assign_roles(mice, cfg(probes_target=1), 20, 0, prev_roles={"b": PROBE})
+        self.assertEqual(r["b"], PROBE)
+
+
+class StrategyTests(unittest.TestCase):
+    def test_probe_never_ends_on_coins(self):
+        s = ScoutsStrategy(cfg(probes_target=1))
+        mem = MapMemory()
+        st = corridor_state(5, [mouse("p", (2, 20))], coins=[(7, 20)])
+        payload, _ = s.plan(st, mem)
+        cmd = payload["mice"][0]
+        self.assertEqual(s.roles["p"], PROBE)
+        self.assertIn("path", cmd)
+        self.assertNotEqual(cmd["path"][-1], [7, 20])
+        self.assertLessEqual(len(cmd["path"]), 5)
+
+    def test_carrier_stays_on_safe_layer(self):
+        s = ScoutsStrategy(cfg(probes_target=0))
+        mem = MapMemory()
+        s.k.safe.update({(x, 20) for x in range(2, 5)})
+        st = corridor_state(5, [mouse("c", (2, 20))])
+        payload, _ = s.plan(st, mem)
+        cmd = payload["mice"][0]
+        self.assertEqual(s.roles["c"], CARRIER)
+        for c in cmd.get("path", []):
+            self.assertTrue(s.k.is_safe(tuple(c)), c)
+        self.assertEqual(cmd["path"][-1], [4, 20])
+
+    def test_carrier_evacuates_on_safe_route(self):
+        s = ScoutsStrategy(cfg(probes_target=0, evac_coins=2))
+        mem = MapMemory()
+        s.k.safe.update({(x, 20) for x in range(14, 20)})
+        st = corridor_state(5, [mouse("c", (16, 20), coins=2)])
+        payload, _ = s.plan(st, mem)
+        self.assertEqual(payload["mice"][0]["path"][-1], [20, 20])
+
+    def test_hatch_detected_from_moves(self):
+        s = ScoutsStrategy(cfg(probes_target=1))
+        mem = MapMemory()
+        s.plan(corridor_state(5, [mouse("p", (2, 20))]), mem)
+        sent = s.k.sent_paths["p"]
+        self.assertEqual(sent[:3], [(3, 20), (4, 20), (5, 20)])
+        mv = {"mouseId": "p", "action": "move", "requested": len(sent), "steps": 3,
+              "completed": False, "reason": "trap", "alive": True, "position": [5, 20]}
+        s.plan(corridor_state(6, [mouse("p", (5, 20), hp=50)], extra={"moves": [mv]}), mem)
+        self.assertIn((5, 20), s.k.hatches)
+        self.assertIn((4, 20), s.k.safe)
+        self.assertFalse(s.k.is_safe((5, 20)))
+        self.assertEqual(s.roles["p"], PROBE)  # побитый и пустой — остаётся зондом
+        for c in s.k.sent_paths.get("p", []):
+            self.assertNotEqual(c, (5, 20))
+
+    def test_ball_sweep_blocks_path(self):
+        s = ScoutsStrategy(cfg(probes_target=1))
+        mem = MapMemory()
+        ball = {"position": [10, 20], "type": "ball", "facing": "left", "active": True}
+        payload, _ = s.plan(corridor_state(5, [mouse("p", (2, 20))], extra={"traps": [ball]}), mem)
+        sweep = set().union(*(sw for sw, _ in s.k.ball_sweeps()))
+        self.assertIn((4, 20), sweep)  # 6 клеток влево от (10,20)
+        cmd = payload["mice"][0]
+        for c in cmd.get("path", []):
+            self.assertNotIn(tuple(c), sweep)
+
+    def test_loss_and_new_expedition(self):
+        s = ScoutsStrategy(cfg(probes_target=1))
+        mem = MapMemory()
+        s.plan(corridor_state(5, [mouse("a", (2, 20)), mouse("b", (3, 20))]), mem)
+        s.plan(corridor_state(6, [mouse("b", (3, 20))]), mem)
+        self.assertEqual(s.k.exp_losses, 1)
+        s.plan(corridor_state(7, []), mem)
+        s.plan(corridor_state(12, [mouse("a", (2, 20)), mouse("b", (3, 20))]), mem)
+        self.assertEqual(s.k.expedition, 2)
+        self.assertEqual(s.k.exp_losses, 0)
+
+    def test_persistence_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "k.json"
+            s = ScoutsStrategy(cfg(persist=1), path)
+            s.k.hatches.add((5, 20))
+            s.k.safe.add((3, 20))
+            s.k.save(force=True)
+            s2 = ScoutsStrategy(cfg(persist=1), path)
+            self.assertIn((5, 20), s2.k.hatches)
+            self.assertIn((3, 20), s2.k.safe)
+
+    def test_log_fields_prefixed(self):
+        s = ScoutsStrategy(cfg())
+        s.plan(corridor_state(5, [mouse("a", (2, 20))]), MapMemory())
+        self.assertTrue(all(k.startswith("scouts_") for k in s.log_fields()))
+
+
+if __name__ == "__main__":
+    unittest.main()
