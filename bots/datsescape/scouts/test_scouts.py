@@ -106,6 +106,22 @@ class StrategyTests(unittest.TestCase):
             self.assertTrue(s.k.is_safe(tuple(c)), c)
         self.assertEqual(cmd["path"][-1], [4, 20])
 
+    def test_retreat_breaks_out_after_standing_still(self):
+        # Живой dats-escape-test-13: раненая мышь с монетами, безопасный слой из 1 клетки
+        # (после рестарта бота) — крутилась на месте 35+ ходов.
+        s = ScoutsStrategy(cfg(probes_target=0))
+        mem = MapMemory()
+        moved_at = None
+        for turn in range(5, 5 + s.RETREAT_STUCK_RELEASE + 3):
+            st = corridor_state(turn, [mouse("r", (2, 20), hp=40, coins=3)])
+            payload, _ = s.plan(st, mem)
+            self.assertEqual(s.roles["r"], RETREAT)
+            if payload["mice"] and payload["mice"][0].get("path"):
+                moved_at = turn
+                break
+        self.assertIsNotNone(moved_at)
+        self.assertGreaterEqual(moved_at - 5, s.RETREAT_STUCK_RELEASE)
+
     def test_carrier_evacuates_on_safe_route(self):
         s = ScoutsStrategy(cfg(probes_target=0, evac_coins=2))
         mem = MapMemory()

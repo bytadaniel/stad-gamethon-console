@@ -241,14 +241,28 @@ class ScoutsStrategy:
             return self._follow(m, res.path_to(exit_cell))
         return self._advance(m, res)
 
+    RETREAT_STUCK_RELEASE = 3  # ходов на месте, после которых RETREAT идёт как зонд (через туман)
+
     def _retreat(self, m: dict[str, Any]) -> dict[str, Any] | None:
         mid = str(m["id"])
+        pos = self.positions[mid]
+        # Счётчик ходов на месте. Живой dats-escape-test-13: после рестарта бота безопасный слой
+        # из 1 клетки, мышь с 5 монетами крутилась на месте 35+ ходов — монеты сгорели бы.
+        still = getattr(self, "_retreat_still", {})
+        last = getattr(self, "_retreat_last", {})
+        still[mid] = still.get(mid, 0) + 1 if last.get(mid) == pos else 0
+        last[mid] = pos
+        self._retreat_still, self._retreat_last = still, last
+
         res = self._safe_search(m)
         exit_cell = self._reachable_exit(res)
         if exit_cell:
             self.goals[mid] = list(exit_cell)
             return self._follow(m, res.path_to(exit_cell))
-        return self._advance(m, res)
+        cmd = self._advance(m, res)
+        if still[mid] >= self.RETREAT_STUCK_RELEASE and (cmd is None or not cmd.get("path")):
+            return self._probe(m)  # по безопасному слою идти некуда — пробиваемся к центру как зонд
+        return cmd
 
     # ================================================================= movement helpers
     def _safe_search(self, m: dict[str, Any], max_dist: float = 400):
