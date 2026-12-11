@@ -1,15 +1,22 @@
-"""D. Колонна «разведчик + ведомые» (флаг FLAGS.column). None = legacy.
+"""D. Колонна «разведчики + ведомые» (флаг FLAGS.column). None = legacy.
 
-Идея: новые клетки открывает только разведчик (1, при отряде >= 8 — 2). Остальные
-мыши (ведомые) ходят только по безопасному слою (клетки, пройденные без срабатывания
-ловушки), тянутся за разведчиком, подбирают лут на слое (или в 1 шаге от него) и
-при эвакуации идут к выходу тоже по слою.
+Идея: новые клетки открывают только разведчики (1 при отряде из 1-2 мышей, 2 — при
+SCOUTS_TWO_MIN и больше). Остальные мыши (ведомые) ходят только по безопасному слою (клетки,
+пройденные без срабатывания ловушки), тянутся за ведущим разведчиком (plan.scouts[0]),
+подбирают лут на слое (или в 1 шаге от него) и при эвакуации идут к выходу тоже по слою.
 
-Разведчик стабилен между ходами (memory.column_state) и меняется, только если получил
-урон (hp ниже, чем при назначении), погиб или пропал. Новый — мышь с полным HP,
-предпочтительно с кепкой (поглощает удар ловушки) и сыром, без монет, ближе к выходу.
-Если полного HP нет ни у кого — самая здоровая мышь с сыром; если и таких нет —
-разведчика нет, все стоят на безопасном слое.
+Разведка — работа «расходных» мышей: без монет, с меньшим HP. Ценные (монеты, полный HP)
+идут ведомыми. Разведчик стабилен между ходами (memory.column_state) и меняется, только если
+погиб/пропал, набрал SCOUT_DROP_COINS монет или больше не может ходить в туман
+(hp_policy.is_retreat: hp <= 50 без сыра и кепки). Урон сам по себе роль не снимает.
+
+Два разведчика расходятся: второй платит штраф за клетки рядом с путём/следом ведущего
+(diverge_penalties) и обходит кольцо в другую сторону; цель-фронтир ведущего занята через
+claimed_targets. Поводок: ведущий — LEASH от ближайшего ведомого, второй — LEASH_FAR.
+
+Эвакуирующиеся (решение планировщика) не разведывают и не держат поводок. Эвакуант на краю
+слоя идёт мостиком по известным клеткам к выходу (слабый — по BRIDGE_STEP_CAP непроверенных
+за ход), а если их нет — за разведчиком (живой test-17).
 """
 
 from __future__ import annotations
@@ -18,10 +25,21 @@ from dataclasses import dataclass, field
 import heapq
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+try:
+    from .hp_policy import HATCH_DMG, is_retreat
+    from .traps import REACTIVATE_AFTER
+except ImportError:  # запуск модулем без пакета (тесты)
+    from hp_policy import HATCH_DMG, is_retreat  # type: ignore[no-redef]
+    from traps import REACTIVATE_AFTER  # type: ignore[no-redef]
+
 Vec2 = Tuple[int, int]
 
 FULL_HP = 100
-SCOUTS_BIG_SQUAD = 8          # с этого размера отряда — 2 разведчика
+SCOUTS_TWO_MIN = 3            # с этого размера отряда (живых мышей) — 2 разведчика
+SCOUT_DROP_COINS = 2          # разведчик с таким числом монет становится ведомым (и не назначается)
+DIVERGE_PEN = 2.0             # штраф второму разведчику за клетку рядом с путём/следом ведущего
+DIVERGE_RADIUS = 3            # радиус (манхэттен) этой зоны
+SECOND_SCOUT_EXPANSIONS = 2000  # предел A* к выходу для второго разведчика (время хода)
 FOLLOWER_KNOWN_COST = 4.0     # цена видимой, но непроверенной клетки для ведомого (A*)
 FOLLOWER_LOOT_RADIUS = 10     # дальность (шаги по слою) за лутом для ведомого
 FOLLOWER_EVAC_LOOT_RADIUS = 4 # то же при эвакуации
@@ -30,8 +48,12 @@ MAX_EXPANSIONS = 5000         # предел Дейкстры по слою на
 DANGER_PEN = 5.0              # штраф клетки (рельса шара и т.п.), с которого ведомый сходит со слоя на 1 шаг
 LEASH = 10                    # разведчик заканчивает ход не дальше LEASH шагов (BFS по известным клеткам) от ближайшего ведомого
 LEASH_SEARCH = 2 * LEASH      # глубина BFS от ведомых; дальше — «за поводком»
+LEASH_FAR = 2 * LEASH        # поводок второго (не ведущего) разведчика
 LEASH_STALL_TURNS = 4         # разведчик удержан столько ходов, а разрыв не сокращается -> поводок снимается
 FOLLOWER_CATCHUP_LOOT_RADIUS = 2  # радиус лута ведомого, пока разведчик дальше LEASH/2 (догоняем, не собираем)
+BRIDGE_MAX_UNVERIFIED = 6     # застрявший ведомый проходит до стольких непроверенных известных клеток к слою ближе к разведчику
+BRIDGE_STEP_CAP = 2           # за ход ведомый проходит по мостику не больше стольких непроверенных клеток (1..3)
+BRIDGE_UNVERIFIED_COST = 4.0  # доп. цена непроверенной клетки в мостике (слой предпочтительнее)
 
 SCOUT = "SCOUT"
 FOLLOWER = "FOLLOWER"
@@ -42,6 +64,8 @@ class ColumnPlan:
     scouts: List[str] = field(default_factory=list)
     followers: Set[str] = field(default_factory=set)
     positions: Dict[str, Vec2] = field(default_factory=dict)
+    evacuating: Set[str] = field(default_factory=set)  # несут монеты к выходу: не разведчики, не якоря поводка
+    turn_no: int = 0  # ход планирования (активность телепортов для ведомых)
 
     def anchor(self) -> Optional[Vec2]:
         for sid in self.scouts:
@@ -82,21 +106,33 @@ def safe_layer(memory: Any) -> Set[Vec2]:
     return override if override is not None else memory.verified_safe
 
 
+def _can_scout(m: Dict[str, Any]) -> bool:
+    """Может разведывать: живой, без полного кармана монет, hp_policy не запрещает туман."""
+    return _hp(m) > 0 and _pocket(m)[0] < SCOUT_DROP_COINS and not is_retreat(m)
+
+
 def _scout_key(m: Dict[str, Any], exit_pos: Vec2) -> Tuple[Any, ...]:
+    """«Расходные» первыми: без монет, меньше HP; затем кепка, сыр, ботинки, ближе к выходу."""
     coins, cheese = _pocket(m)
+    eq = _eq(m)
     pos = _pt(m.get("position")) or exit_pos
     return (
-        0 if int(_eq(m).get("cap", 0) or 0) > 0 else 1,
+        coins,
+        _hp(m),
+        0 if int(eq.get("cap", 0) or 0) > 0 else 1,
         0 if cheese > 0 else 1,
-        0 if coins == 0 else 1,
+        0 if int(eq.get("boots", 0) or 0) > 0 else 1,
         _manhattan(pos, exit_pos),
         str(m.get("id", "")),
     )
 
 
-def plan_turn(mice: List[Dict[str, Any]], memory: Any, turn_no: int) -> ColumnPlan:
-    """Выбирает разведчика(ов) на ход; остальные — ведомые."""
-    plan = ColumnPlan()
+def plan_turn(
+    mice: List[Dict[str, Any]], memory: Any, turn_no: int, evacuating: Optional[Set[str]] = None
+) -> ColumnPlan:
+    """Выбирает разведчиков на ход; остальные — ведомые. plan.scouts[0] — ведущий (якорь колонны).
+    evacuating — id мышей с решением об эвакуации (планировщик): разведчиками не назначаются."""
+    plan = ColumnPlan(turn_no=turn_no, evacuating=set(evacuating or ()))
     by_id: Dict[str, Dict[str, Any]] = {}
     for m in mice:
         mid = str(m.get("id", ""))
@@ -114,23 +150,25 @@ def plan_turn(mice: List[Dict[str, Any]], memory: Any, turn_no: int) -> ColumnPl
         st["scouts"] = {}
         return plan
 
-    n_scouts = 2 if len(by_id) >= SCOUTS_BIG_SQUAD else 1
+    n_scouts = 2 if len(by_id) >= SCOUTS_TWO_MIN else 1
+    # Липкие: урон роль не снимает (иначе расходные мыши с низким HP менялись бы каждый ход)
     kept: Dict[str, int] = {}
-    for sid, hp0 in st["scouts"].items():
+    for sid in st["scouts"]:
         m = by_id.get(sid)
-        if m is not None and _hp(m) >= hp0 and len(kept) < n_scouts:
-            kept[sid] = max(hp0, _hp(m))  # лечение поднимает базу
+        if m is not None and _can_scout(m) and sid not in plan.evacuating and len(kept) < n_scouts:
+            kept[sid] = _hp(m)
     exit_pos = getattr(memory, "exit_pos", (0, 0))
-    rest = [m for mid, m in by_id.items() if mid not in kept]
-    full = sorted((m for m in rest if _hp(m) >= FULL_HP), key=lambda m: _scout_key(m, exit_pos))
-    pool = full or sorted(
-        (m for m in rest if _pocket(m)[1] > 0),
-        key=lambda m: (-_hp(m), _scout_key(m, exit_pos)),
+    pool = sorted(
+        (m for mid, m in by_id.items() if mid not in kept and mid not in plan.evacuating and _can_scout(m)),
+        key=lambda m: _scout_key(m, exit_pos),
     )
     if not kept and not pool:
-        # Нет ни полного HP, ни сыра: без разведчика отряд стоит на месте (живой прогон test-12).
-        # Разведчиком становится самая здоровая мышь; при HP <= 50 без сыра hp_policy всё равно запретит туман.
-        pool = sorted(by_id.values(), key=lambda m: (-_hp(m), _scout_key(m, exit_pos)))
+        # Разведывать некому (монеты / RETREAT / эвакуация): без разведчика отряд стоит (живой test-12).
+        # Берём одного: способного ходить в туман, затем наименее нагруженного и здорового (при RETREAT
+        # hp_policy отпустит его в туман после RETREAT_STUCK_RELEASE ходов на месте).
+        pool = sorted(
+            by_id.values(), key=lambda m: (is_retreat(m), _pocket(m)[0], -_hp(m), _scout_key(m, exit_pos))
+        )[:1]
     for m in pool:
         if len(kept) >= n_scouts:
             break
@@ -139,6 +177,44 @@ def plan_turn(mice: List[Dict[str, Any]], memory: Any, turn_no: int) -> ColumnPl
     plan.scouts = list(kept)
     plan.followers = {mid for mid in by_id if mid not in kept}
     return plan
+
+
+def is_second_scout(plan: Optional[ColumnPlan], mid: str) -> bool:
+    return plan is not None and mid in plan.scouts[1:]
+
+
+def diverge_penalties(
+    plan: Optional[ColumnPlan],
+    mid: str,
+    penalties: Dict[Vec2, float],
+    scout_paths: Dict[str, List[Vec2]],
+    memory: Any,
+) -> None:
+    """Второй разведчик не идёт тем же путём, что ведущий: штраф DIVERGE_PEN клеткам в радиусе
+    DIVERGE_RADIUS от позиции, следа (recent_trail) и запланированного пути ведущего; обход кольца —
+    в другую сторону. Ведущий (scouts[0]) планирует первым и штрафов не получает."""
+    if not is_second_scout(plan, mid):
+        return None
+    lead = plan.scouts[0]
+    src: Set[Vec2] = set(scout_paths.get(lead) or ())
+    src.update(getattr(memory, "recent_trail", {}).get(lead) or ())
+    if lead in plan.positions:
+        src.add(plan.positions[lead])
+    own = plan.positions.get(mid)
+    zone: Set[Vec2] = set()
+    r = DIVERGE_RADIUS
+    for cx, cy in src:
+        for dx in range(-r, r + 1):
+            rest = r - abs(dx)
+            for dy in range(-rest, rest + 1):
+                zone.add((cx + dx, cy + dy))
+    zone.discard(own)
+    for c in zone:
+        penalties[c] = penalties.get(c, 0.0) + DIVERGE_PEN
+    signs = getattr(memory, "mouse_orbit_sign", None)
+    if isinstance(signs, dict):
+        signs[mid] = -signs.get(lead, 1)
+    return None
 
 
 def order(plan: Optional[ColumnPlan], ordered: List[Dict[str, Any]], memory: Any) -> List[Dict[str, Any]]:
@@ -177,15 +253,21 @@ def adjust_costs(plan: Any, mouse: Dict[str, Any], costs: Any, memory: Any) -> N
     return None
 
 
-def _leash_dist(plan: ColumnPlan, mid: str, extra: List[Vec2], memory: Any) -> Dict[Vec2, int]:
+def _leash_anchors(plan: ColumnPlan) -> Set[str]:
+    """Ведомые, к которым привязан поводок: эвакуирующиеся не в счёт (живой test-17: разведчик часами
+    кружил вокруг застрявшего на краю слоя эвакуанта вместо того, чтобы растить слой к выходу)."""
+    return plan.followers - plan.evacuating
+
+
+def _leash_dist(plan: ColumnPlan, mid: str, extra: List[Vec2], memory: Any, depth: int = LEASH_SEARCH) -> Dict[Vec2, int]:
     """Многоисточниковая BFS от ведомых по известным проходимым клеткам (+ клетки пути разведчика,
-    т.к. он может шагнуть в туман), глубина <= LEASH_SEARCH. Manhattan не годится: в лабиринте
+    т.к. он может шагнуть в туман), глубина <= depth. Manhattan не годится: в лабиринте
     за стеной «рядом» может быть 40 шагов обхода; BFS ограничена ~2*20^2 клетками — дёшево."""
     walls, traps, cells = memory.walls, memory.known_traps, memory.cells
     extra_set = set(extra)
     dist: Dict[Vec2, int] = {}
     q: List[Vec2] = []
-    for fid in plan.followers:
+    for fid in _leash_anchors(plan):
         p = plan.positions.get(fid)
         if p is not None and p not in dist:
             dist[p] = 0
@@ -195,7 +277,7 @@ def _leash_dist(plan: ColumnPlan, mid: str, extra: List[Vec2], memory: Any) -> D
         cur = q[i]
         i += 1
         d = dist[cur]
-        if d >= LEASH_SEARCH:
+        if d >= depth:
             continue
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             nb = (cur[0] + dx, cur[1] + dy)
@@ -207,34 +289,38 @@ def _leash_dist(plan: ColumnPlan, mid: str, extra: List[Vec2], memory: Any) -> D
 
 
 def leash_trim(plan: Optional[ColumnPlan], mid: str, step_path: List[Vec2], memory: Any) -> List[Vec2]:
-    """Поводок разведчика: ход заканчивается не дальше LEASH от ближайшего ведомого.
+    """Поводок разведчика: ход заканчивается не дальше LEASH (второй разведчик — LEASH_FAR)
+    от ближайшего ведомого (не эвакуирующегося).
 
     Путь обрезается до последней клетки в пределах поводка; если разведчик уже за поводком —
     ждёт ([]). Нет ведомых / не разведчик -> путь без изменений. Если разведчика держат
     LEASH_STALL_TURNS ходов, а разрыв не сокращается (ведомые не могут подойти), поводок снимается
     до тех пор, пока разрыв снова не станет <= LEASH.
     """
-    if plan is None or mid not in plan.scouts or not plan.followers or not step_path:
+    if plan is None or mid not in plan.scouts or not _leash_anchors(plan) or not step_path:
         return step_path
     pos = plan.positions.get(mid)
     if pos is None:
         return step_path
-    dist = _leash_dist(plan, mid, step_path, memory)
-    far = LEASH_SEARCH + 1
+    limit = LEASH if mid == plan.scouts[0] else LEASH_FAR
+    dist = _leash_dist(plan, mid, step_path, memory, 2 * limit)
+    far = 2 * limit + 1
     cur_gap = dist.get(pos, far)
     st = getattr(memory, "column_state", None)
     leash = st.setdefault("leash", {}) if isinstance(st, dict) else {}
     rec = leash.get(mid) or {"held": 0, "gap": far}
-    if cur_gap <= LEASH:
-        rec = {"held": 0, "gap": cur_gap}
-    elif rec["held"] >= LEASH_STALL_TURNS:
-        leash[mid] = rec  # ведомые не подтягиваются — не держим отряд на месте
-        return step_path
     keep = 0
     for i, cell in enumerate(step_path):
-        if dist.get(cell, far) <= LEASH:
+        if dist.get(cell, far) <= limit:
             keep = i + 1
-    if keep < len(step_path):
+    if keep == len(step_path):
+        rec = {"held": 0, "gap": cur_gap}
+    elif rec["held"] >= LEASH_STALL_TURNS and cur_gap >= rec["gap"]:
+        # Ведомые не подтягиваются — не держим отряд на месте. Считаем по факту обрезки, а не по
+        # cur_gap <= LEASH: иначе разведчик ровно на границе поводка (живой test-16, gap=10) ждёт вечно.
+        leash[mid] = rec
+        return step_path
+    else:
         rec = {"held": rec["held"] + 1 if cur_gap >= rec["gap"] else 0, "gap": cur_gap}  # сравнение с прошлым ходом
         # Ожидание на поводке — не застревание: не даём детектору пометить цель проваленной
         getattr(memory, "stuck_turns", {}).pop(mid, None)
@@ -340,6 +426,9 @@ def follower_path(
 
     # 1) Лут
     radius = FOLLOWER_EVAC_LOOT_RADIUS if must_evacuate else FOLLOWER_LOOT_RADIUS
+    weak = _hp(mouse) <= HATCH_DMG and int(_eq(mouse).get("cap", 0) or 0) <= 0  # следующий люк убьёт
+    if must_evacuate and weak and _pocket(mouse)[1] == 0:
+        radius = FOLLOWER_LOOT_RADIUS  # раненому эвакуанту сыр важнее спешки
     if catch_up:
         radius = min(radius, FOLLOWER_CATCHUP_LOOT_RADIUS)
     best: Optional[Tuple[float, Vec2]] = None
@@ -381,11 +470,131 @@ def follower_path(
         )
 
     target = min(done, key=score)
+    if anchor is None and target not in exit_cells:
+        # Эвакуант, слой не доходит до выхода (живой test-17: стоял на краю слоя ~100 ходов, пока не убили).
+        # Мостик к выходу по известным клеткам (цель — и непроверенная клетка ближе к выходу); слабый
+        # (следующий люк убьёт) — по BRIDGE_STEP_CAP непроверенных за ход, крепкий — в обычном темпе.
+        # Решение не зависит от места на слое — нет качелей «к краю слоя / за разведчиком».
+        bridge = _unstuck_path(
+            plan, pos, exit_pos, _manhattan(target, exit_pos), done, layer, own, memory, hard_avoid, penalties,
+            known_goals=True, capped=weak,
+        )
+        if bridge:
+            return bridge
+        if anchor0 is not None:
+            # Известных клеток к выходу нет — идём за разведчиком, он растит слой (поводок нас не ждёт)
+            anchor, exit_w = anchor0, ANCHOR_EXIT_WEIGHT
+            target = min(done, key=score)
     if penalties.get(target, 0.0) >= DANGER_PEN:
         # На слое негде встать вне опасности (рельса шара) — шаг на соседнюю известную клетку
         escapes = [c for c, e in loot_edges.items() if e == pos and penalties.get(c, 0.0) < DANGER_PEN]
         if escapes:
             return [min(escapes, key=lambda c: (penalties.get(c, 0.0), _manhattan(c, exit_pos)))]
+    # Слой не ведёт к разведчику (живой test-16: разведчик ушёл телепортом, ведомые стояли ~170 ходов)
+    if anchor is not None and _manhattan(target, anchor) > LEASH // 2 and (
+        target == pos or _manhattan(target, anchor) > LEASH
+    ):
+        unstuck = _unstuck_path(
+            plan, pos, anchor, _manhattan(target, anchor), done, layer, own, memory, hard_avoid, penalties
+        )
+        if unstuck:
+            return unstuck
     if target == pos:
         return []
     return _path_to(target)
+
+
+def _unstuck_path(
+    plan: Any,
+    pos: Vec2,
+    anchor: Vec2,
+    best_d: int,
+    reached: Set[Vec2],
+    layer: Set[Vec2],
+    own: Set[Vec2],
+    memory: Any,
+    hard_avoid: Set[Vec2],
+    penalties: Dict[Vec2, float],
+    known_goals: bool = False,
+    capped: bool = True,
+) -> List[Vec2]:
+    """Застрявший ведомый: 1) мостик — по известным клеткам (не больше BRIDGE_MAX_UNVERIFIED
+    непроверенных, без тумана/стен/ловушек) к клетке слоя ближе к разведчику, чем best_d;
+    reached — клетки, уже достижимые по слою (их не берём: иначе качели между целями).
+    known_goals — целью может быть и непроверенная известная клетка (эвакуация к выходу);
+    capped — не больше BRIDGE_STEP_CAP непроверенных клеток за ход (False — режет только скорость).
+    2) иначе — на активный телепорт, если его известные исходы (или он сам) ближе к разведчику.
+    [] — ничего не нашлось."""
+    walls, traps, cells = memory.walls, memory.known_traps, memory.cells
+    turn_no = getattr(plan, "turn_no", 0)
+    active_tp = {
+        c for c, trig in getattr(memory, "known_teleports", {}).items() if turn_no >= trig + REACTIVATE_AFTER
+    }
+    dist: Dict[Vec2, float] = {pos: 0.0}
+    unv: Dict[Vec2, int] = {pos: 0}
+    parent: Dict[Vec2, Optional[Vec2]] = {pos: None}
+    heap: List[Tuple[float, Vec2]] = [(0.0, pos)]
+    tp_edges: Dict[Vec2, Vec2] = {}  # активный телепорт -> клетка, с которой на него шагаем
+    done: Set[Vec2] = set()
+    while heap and len(done) < MAX_EXPANSIONS:
+        d, cur = heapq.heappop(heap)
+        if cur in done:
+            continue
+        done.add(cur)
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            nb = (cur[0] + dx, cur[1] + dy)
+            if nb in active_tp:
+                tp_edges.setdefault(nb, cur)
+                continue
+            if nb in walls or nb in hard_avoid or nb in traps:
+                continue
+            safe = nb in layer or nb in own
+            if not safe and nb not in cells:
+                continue  # туман
+            u = unv[cur] + (0 if safe else 1)
+            if u > BRIDGE_MAX_UNVERIFIED:
+                continue
+            nd = d + 1.0 + (0.0 if safe else BRIDGE_UNVERIFIED_COST) + penalties.get(nb, 0.0)
+            if nd < dist.get(nb, float("inf")):
+                dist[nb] = nd
+                unv[nb] = u
+                parent[nb] = cur
+                heapq.heappush(heap, (nd, nb))
+
+    def _path_to(target: Vec2) -> List[Vec2]:
+        out: List[Vec2] = []
+        cur: Optional[Vec2] = target
+        while cur is not None and cur != pos:
+            out.append(cur)
+            cur = parent.get(cur)
+        out.reverse()
+        return out
+
+    # 1) Мостик: конец пути — клетка слоя (при known_goals и непроверенная), не на своей мыши
+    goals = [
+        c for c in done
+        if (known_goals or c in layer) and c not in own and c not in reached and _manhattan(c, anchor) < best_d
+    ]
+    if goals:
+        path = _path_to(min(goals, key=lambda c: (_manhattan(c, anchor), dist[c])))
+        # Осторожно: не больше BRIDGE_STEP_CAP непроверенных клеток за ход (пройденные станут слоем)
+        n_unv = 0
+        for i, c in enumerate(path):
+            if c not in layer and c not in own:
+                n_unv += 1
+                if capped and n_unv >= BRIDGE_STEP_CAP:
+                    return path[: i + 1]
+        return path
+
+    # 2) Телепорт: исход случайный — берём средний по известным исходам
+    here = _manhattan(pos, anchor)
+    best_tp: Optional[Tuple[float, float, Vec2]] = None
+    for tp, edge in tp_edges.items():
+        outs = getattr(memory, "teleport_outcomes", {}).get(tp) or [tp]
+        exp = sum(_manhattan(o, anchor) for o in outs) / len(outs)
+        if exp < here and (best_tp is None or (exp, dist[edge]) < best_tp[:2]):
+            best_tp = (exp, dist[edge], tp)
+    if best_tp is not None:
+        tp = best_tp[2]
+        return [*_path_to(tp_edges[tp]), tp]
+    return []

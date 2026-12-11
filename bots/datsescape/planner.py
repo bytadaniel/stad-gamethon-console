@@ -719,6 +719,24 @@ def bfs_ring_breaker_frontier(
     return path
 
 
+def _must_evacuate(m: dict[str, Any], memory: "MapMemory", turn_no: int) -> bool:
+    """Решение «нести монеты к выходу» (E: goals, иначе legacy-триггеры)."""
+    evac_decision = goals.must_evacuate(m, memory, turn_no) if cfg.FLAGS.evac_goals else None
+    if evac_decision is not None:
+        return bool(evac_decision)
+    pos = _pt(m.get("position")) or memory.exit_pos
+    coins, _ = _pocket_counts(m)
+    coin_cap, _ = _mouse_caps(m)
+    hp = int(m.get("hp", 100))
+    dist_to_exit = manhattan(pos, memory.exit_pos)
+    return (
+        coins >= coin_cap
+        or (coins >= 2 and dist_to_exit <= 55)
+        or (coins >= 1 and turn_no >= 790)
+        or (coins >= 1 and hp <= 45 and dist_to_exit <= 95)
+    )
+
+
 def _choose_inward_path(
     pos: Vec2,
     mid: str,
@@ -730,6 +748,7 @@ def _choose_inward_path(
     turn_no: int = 0,
     force_frontier: bool = False,
     costs: PathCosts | None = None,
+    max_expansions: int = 5000,
 ) -> list[Vec2]:
     """Двухфазный навигатор: A* по магистрали к центру -> стабилизированный Ring-Breaker Frontier."""
     # Проверяем сохранённую цель фронтира, чтобы мыши не срывались в пинг-понг каждый ход
@@ -773,6 +792,7 @@ def _choose_inward_path(
             safe_cells=memory.safe_layer_override if memory.safe_layer_override is not None else memory.verified_safe,
             highway_cells=memory.highway_cells,
             costs=costs,
+            max_expansions=max_expansions,
         )
         start_h = manhattan(pos, memory.exit_pos)
         # Если дошли до выхода или заметно приблизились — используем A* по магистрали
@@ -805,6 +825,7 @@ def _choose_inward_path(
         safe_cells=memory.safe_layer_override if memory.safe_layer_override is not None else memory.verified_safe,
         highway_cells=memory.highway_cells,
         costs=costs,
+        max_expansions=max_expansions,
     )
     return path
 
@@ -1038,6 +1059,7 @@ def plan_moves_with_paths(
                     enemy_threat_cells.add((ep[0] + ef[0] * step, ep[1] + ef[1] * step))
 
     claimed_targets: set[Vec2] = set()
+    scout_paths: dict[str, list[Vec2]] = {}  # D: полные пути разведчиков этого хода (расхождение второго)
     reserved_ends: set[Vec2] = set()
     stationary_cells: set[Vec2] = set()
     all_positions: dict[str, Vec2] = {}
@@ -1065,7 +1087,10 @@ def plan_moves_with_paths(
     bot_paths: dict[str, list[list[int]]] = {}
     memory.mouse_roles = {}
     role_profiles = _compute_role_profiles(ordered, memory, turn_no)
-    column_plan = column.plan_turn(ordered, memory, turn_no) if flags.column else None
+    column_plan = None
+    if flags.column:  # D: эвакуирующиеся не разведывают и не держат поводок разведчика
+        evacuating = {str(m.get("id", "")) for m in ordered if _must_evacuate(m, memory, turn_no)}
+        column_plan = column.plan_turn(ordered, memory, turn_no, evacuating)
     if column_plan is not None:  # D: стабильный порядок — разведчик планирует первым
         ordered = column.order(column_plan, ordered, memory)
 
@@ -1155,6 +1180,8 @@ def plan_moves_with_paths(
                 penalties[c] = penalties.get(c, 0.0) + 12.0
         if flags.hp_policy:  # A: при критическом HP штрафуем непроверенные клетки (и в BFS, и в A*)
             hp_policy.adjust_penalties(penalties, m, memory)
+        if col_role == column.SCOUT:  # D: второй разведчик не идёт путём ведущего
+            column.diverge_penalties(column_plan, mid, penalties, scout_paths, memory)
 
         # Союзники могут проходить друг сквозь друга по пути, запрещаем только клетки уже стоящих на месте мышей
         base_avoid_without_tp = active_pits | hard_balls | stationary_cells
@@ -1226,14 +1253,7 @@ def plan_moves_with_paths(
                 continue
 
         # 3. Выбор цели с интерполяцией ролей: Эвакуация / Death-Drop / Лут / Магистраль к центру
-        is_near_exit = dist_to_exit <= 55
-        evac_decision = goals.must_evacuate(m, memory, turn_no) if flags.evac_goals else None
-        must_evacuate = evac_decision if evac_decision is not None else (
-            coins >= coin_cap
-            or (coins >= 2 and is_near_exit)
-            or (coins >= 1 and turn_no >= 790)
-            or (coins >= 1 and hp <= 45 and dist_to_exit <= 95)
-        )
+        must_evacuate = _must_evacuate(m, memory, turn_no)
         # Если отряд почти выбит (<=2 мышей) далеко от центра и дойти с грузом нереально -> добираем лут ближе к трассе (Death-Drop)
         death_drop_mode = (
             len(mice) <= 2
@@ -1260,6 +1280,8 @@ def plan_moves_with_paths(
             max_loot_dist = detour
 
         full_path: list[Vec2] = []
+        # D: второй разведчик — урезанный A* к выходу (два A* по 5000 раскрытий удваивали время хода)
+        inward_cap = column.SECOND_SCOUT_EXPANSIONS if column.is_second_scout(column_plan, mid) else 5000
         # D: ведомый идёт только по безопасному слою (лут -> выход -> за разведчиком)
         col_path = column.follower_path(
             column_plan, m, memory, mouse_hard_avoid, penalties, claimed_targets, bool(must_evacuate)
@@ -1281,6 +1303,7 @@ def plan_moves_with_paths(
                 turn_no=turn_no,
                 force_frontier=True,
                 costs=path_costs,
+                max_expansions=inward_cap,
             )
             # Аварийный прыжок через телепорт, если мышь застряла в закрытом кольце без другого прохода
             if not full_path and active_teleports:
@@ -1411,10 +1434,13 @@ def plan_moves_with_paths(
                     turn_no=turn_no,
                     force_frontier=("SCOUT" in role and turn_no % 6 == 0),
                     costs=path_costs,
+                    max_expansions=inward_cap,
                 )
                 if full_path:
                     memory.last_goal[mid] = full_path[-1]
 
+        if col_role == column.SCOUT:  # D:
+            scout_paths[mid] = full_path
         step_path = full_path[:speed]
         if col_role == column.SCOUT and not must_evacuate:  # D: поводок — не отрываться от ведомых
             step_path = column.leash_trim(column_plan, mid, step_path, memory)
