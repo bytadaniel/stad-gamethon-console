@@ -1069,9 +1069,16 @@ def plan_moves_with_paths(
         if mid and pos is not None:
             all_positions[mid] = pos
 
+    # This blocked-cell union is constant during the ordering pass. Building it
+    # inside _free_neighbors copied the full explored wall set once per mouse.
+    taken_for_spacing = memory.walls | hard_avoid | set(all_positions.values()) | enemy_positions
+
     def _free_neighbors(pos: Vec2) -> int:
-        taken = memory.walls | hard_avoid | set(all_positions.values()) | enemy_positions
-        return sum(1 for dx, dy in ORTHO_STEPS if (pos[0] + dx, pos[1] + dy) not in taken)
+        return sum(
+            1
+            for dx, dy in ORTHO_STEPS
+            if (pos[0] + dx, pos[1] + dy) not in taken_for_spacing
+        )
 
     # Приоритет: 1) монеты в кармане (эвакуация), 2) больше свободных соседей (передние выходят первыми)
     ordered = sorted(
