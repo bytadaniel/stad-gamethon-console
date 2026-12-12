@@ -8,7 +8,10 @@ BOT_DIR = Path(__file__).resolve().parent
 if str(BOT_DIR) not in sys.path:
     sys.path.insert(0, str(BOT_DIR))
 
-from planner import MapMemory, plan_moves_with_paths  # noqa: E402
+try:
+    from .planner import MapMemory, plan_moves_with_paths
+except ImportError:  # Running this test file directly from the checkpoint directory.
+    from planner import MapMemory, plan_moves_with_paths  # noqa: E402
 
 
 class DatsEscapeBotTests(unittest.TestCase):
