@@ -90,7 +90,8 @@ class KeepAliveClient:
             headers["Content-Type"] = "application/json"
 
         full_path = f"{self.base_path}/{path.lstrip('/')}"
-        for attempt in range(2):
+        attempts = 2 if method.upper() == "GET" else 1
+        for attempt in range(attempts):
             conn = self._get_conn()
             try:
                 conn.request(method, full_path, body=body, headers=headers)
@@ -106,7 +107,7 @@ class KeepAliveClient:
                 return data, (float(lim) if lim and lim.isdigit() else None)
             except (http.client.HTTPException, OSError):
                 self.close()
-                if attempt == 1:
+                if attempt == attempts - 1:
                     raise
         raise RuntimeError("unreachable")
 
@@ -189,12 +190,14 @@ def run_bot(args: argparse.Namespace) -> None:
         try:
             limiter.acquire()
             arena, srv_lim = client.request_json("GET", args.arena_path)
+            received_at = time.monotonic()
             if srv_lim is not None:
                 limiter.update_from_server_limit(srv_lim)
 
             round_id = str(arena.get("roundId", ""))
             turn_no = arena.get("turnNo")
-            next_turn_in = float(arena.get("nextTurnIn") or 0.5)
+            next_turn_in = max(0.0,float(arena.get("nextTurnIn",0.5)))
+            deadline = received_at + next_turn_in
 
             if round_id and round_id != last_round_id:
                 last_round_id = round_id
@@ -227,15 +230,38 @@ def run_bot(args: argparse.Namespace) -> None:
             cmd_payload, bot_paths = plan_moves_with_paths(arena, memory)
             calc_ms = (time.monotonic() - t0) * 1000.0
 
-            if cmd_payload.get("mice"):
+            # A POST may have succeeded even if its response was lost. Never
+            # re-submit this turn from the outer exception/reconnect loop.
+            if isinstance(turn_no, int):
+                last_acted_turn = turn_no
+            accepted: bool | None = True
+            status = "not_needed"
+            errs = []
+            if cmd_payload.get("mice") or cmd_payload.get("recall"):
                 limiter.acquire()
-                move_resp, _ = client.request_json("POST", args.move_path, cmd_payload)
-                errs = move_resp.get("errors") or []
-            else:
-                errs = []
+                if time.monotonic() >= deadline - 0.05:
+                    accepted=False;status="expired";errs=["turn deadline passed before submission"]
+                else:
+                    try:
+                        move_resp, _ = client.request_json("POST", args.move_path, cmd_payload)
+                        errs = move_resp.get("errors") or []
+                        if move_resp.get("error"):
+                            errs = [*errs,str(move_resp["error"])]
+                        accepted=not bool(errs);status="accepted" if accepted else "rejected"
+                    except Exception as exc:
+                        errs=[str(exc)]
+                        accepted=False if str(exc).startswith("HTTP 4") else None
+                        status="rejected" if accepted is False else "unknown"
+                        print(f"[Error] {exc}",file=sys.stderr,flush=True)
+            if accepted is not True:
+                memory.last_sent_paths.clear()
 
             state_for_log = dict(arena)
             state_for_log["bot_paths"] = bot_paths
+            state_for_log["bot_command"] = cmd_payload
+            state_for_log["bot_command_accepted"] = accepted
+            state_for_log["bot_command_status"] = status
+            state_for_log["bot_command_errors"] = errs
             state_for_log["bot_roles"] = dict(memory.mouse_roles)
             state_for_log["bot_generation"] = memory.generation
             state_for_log["bot_flags"] = bot_config.flags_dict()
@@ -252,7 +278,7 @@ def run_bot(args: argparse.Namespace) -> None:
             )
             if args.once:
                 return
-            time.sleep(max(0.05, next_turn_in - 0.12))
+            time.sleep(max(0.05, deadline - time.monotonic() + 0.02))
         except Exception as exc:  # noqa: BLE001
             print(f"[Error] {exc}", file=sys.stderr, flush=True)
             if args.once:

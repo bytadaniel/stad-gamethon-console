@@ -2,9 +2,10 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const {LiveMotion, BallMemory} = require('./motion.js');
+const {LiveMotion, BallMemory, observedRoute, sample} = require('./motion.js');
 const mouse = (position = [0,0]) => ({id:'m', position, facing:'up', speed:5});
 const frame = extra => ({roundId:'r', turnNo:1, nextTurnIn:1,
+  bot_tick_ms:1000,bot_command_accepted:true,bot_command:{mice:[{id:'m',path:[[1,0],[1,1]]}]},
   mice:[mouse()], bot_paths:{m:[[0,0],[1,0],[1,1]]}, ...extra});
 
 const rail = () => ({roundId:'r', turnNo:1,
@@ -62,20 +63,73 @@ test('LIVE balls animate past a single tick while mice hold at command endpoint'
   const f={...frame(),...rail()};
   const original=JSON.stringify(f);
   motion.set(f,0);
-  assert.deepEqual(motion.ballsAt(1333*2)[0].pose.pos,[6,0]);
-  assert.deepEqual(motion.pose('mouse:m',1333*2).pos,[1,1]);
+  assert.deepEqual(motion.ballsAt(motion.tickMs*2)[0].pose.pos,[6,0]);
+  assert.deepEqual(motion.pose('mouse:m',motion.tickMs*2).pos,[1,1]);
   assert.equal(JSON.stringify(f),original);
 });
 
-test('legacy long plans advance only one speed budget and do not snap back next tick', () => {
+test('legacy plans are held until server positions confirm actual movement', () => {
   const m = new LiveMotion();
   const path = Array.from({length:20}, (_, i) => [i+1, 0]);
-  m.set(frame({bot_paths:{m:path}}), 0);
-  assert.deepEqual(m.pose('mouse:m', 1000).pos, [5,0]);
-  m.set(frame({turnNo:2, mice:[mouse([5,0])], bot_paths:{}}), 1000);
-  assert.deepEqual(m.pose('mouse:m', 1000).pos, [5,0]);
-  m.set(frame({bot_paths:{m:[[0,0], ...path]}}), 0, true);
-  assert.deepEqual(m.pose('mouse:m', 1000).pos, [5,0]);
+  m.set(frame({bot_command:null,bot_command_accepted:null,bot_paths:{m:path}}), 0);
+  assert.deepEqual(m.pose('mouse:m', 1000).pos, [0,0]);
+  m.set(frame({turnNo:2, mice:[mouse([5,0])], bot_command:null,bot_paths:{},moves:[{mouseId:'m',steps:5}]}), 1000);
+  assert.deepEqual(m.pose('mouse:m', 1000).pos, [0,0]);
+  assert.deepEqual(m.pose('mouse:m', 1500).pos, [2.5,0]);
+  assert.deepEqual(m.pose('mouse:m', 2000).pos, [5,0]);
+});
+
+test('round 73: wrong lab_6 previews reconcile along floor without a snap or wall crossing', () => {
+  const {frames}=JSON.parse(fs.readFileSync(`${__dirname}/fixtures/round73-motion.json`,'utf8'));
+  const motion=new LiveMotion();motion.set(frames[0],0);
+  for (const entity of frames[0].mice) assert.deepEqual(motion.pose(`mouse:${entity.id}`,500).pos,entity.position);
+  motion.set(frames[1],1500);
+  for (const entity of frames[1].mice) {
+    const previous=frames[0].mice.find(m=>m.id===entity.id);
+    const route=observedRoute(frames[0],frames[1],entity.id);
+    if (entity.id.startsWith('976ed')) {
+      // This move contains unseen intermediate floor. Preserve the server
+      // endpoint rather than inventing a route through fog.
+      assert.equal(route,null);
+      assert.deepEqual(motion.pose(`mouse:${entity.id}`,1500).pos,entity.position);
+      continue;
+    }
+    assert(route);
+    assert.deepEqual(route[0],previous.position);assert.deepEqual(route.at(-1),entity.position);
+    assert(route.length-1<=frames[1].moves.find(m=>m.mouseId===entity.id).steps);
+    const walls=new Set(frames[1].explored_walls.map(String));
+    for (let i=1;i<route.length;i++) {
+      assert(!walls.has(String(route[i])));
+      assert.equal(Math.abs(route[i][0]-route[i-1][0])+Math.abs(route[i][1]-route[i-1][1]),1);
+    }
+    assert.deepEqual(motion.pose(`mouse:${entity.id}`,1500).pos,previous.position);
+  }
+  // The next snapshot arrives while an earlier confirmed move is still
+  // animating. Fractional positions must continue, not snap to the grid.
+  const poses=new Map(frames[1].mice.map(m=>[m.id,motion.pose(`mouse:${m.id}`,2800).pos]));
+  motion.set(frames[2],2800);
+  for (const entity of frames[2].mice) {
+    assert.deepEqual(motion.pose(`mouse:${entity.id}`,2800).pos,poses.get(entity.id));
+    assert.deepEqual(motion.pose(`mouse:${entity.id}`,10000).pos,entity.position);
+  }
+});
+
+test('reconstruction rejects unknown geometry, teleports and impossible step counts', () => {
+  const before=frame({bot_command:null,bot_command_accepted:null,bot_paths:{}});
+  const after=frame({turnNo:2,mice:[mouse([2,0])],moves:[{mouseId:'m',steps:2}]});
+  assert.equal(observedRoute(before,after,'m'),null);
+  assert.deepEqual(observedRoute(before,{...after,cells:[[1,0]]},'m'),[[0,0],[1,0],[2,0]]);
+  assert.equal(observedRoute(before,{...after,cells:[[1,0]],moves:[{mouseId:'m',steps:1}]},'m'),null);
+  assert.equal(observedRoute(before,{...after,cells:[[1,0]],moves:[{mouseId:'m',steps:2,reason:'teleport'}]},'m'),null);
+});
+
+test('animation duration follows tick cadence rather than nextTurnIn phase', () => {
+  const motion=new LiveMotion();
+  for (const phase of [0.04,0.65,1.49]) {
+    motion.set(frame({bot_tick_ms:1500,nextTurnIn:phase}),0,true);
+    assert.deepEqual(motion.pose('mouse:m',750).pos,[1,0]);
+    assert.deepEqual(motion.pose('mouse:m',1500).pos,[1,1]);
+  }
 });
 
 test('exact action overrides longer preview, including seven steps with boots', () => {
@@ -83,7 +137,7 @@ test('exact action overrides longer preview, including seven steps with boots', 
   const path = Array.from({length:20}, (_, i) => [i+1, 0]);
   m.set(frame({bot_paths:{m:path}, bot_command:{mice:[{id:'m',path:path.slice(0,2)}]}}), 0);
   assert.deepEqual(m.pose('mouse:m', 1000).pos, [2,0]);
-  m.set(frame({mice:[{...mouse(),speed:7}], bot_paths:{m:path}}), 0, true);
+  m.set(frame({mice:[{...mouse(),speed:7}], bot_paths:{m:path},bot_command:{mice:[{id:'m',path:path.slice(0,7)}]}}), 0, true);
   assert.deepEqual(m.pose('mouse:m', 1000).pos, [7,0]);
 });
 
@@ -123,9 +177,9 @@ test('authoritative teleport and round replacement snap; removed mice vanish', (
 test('small axial correction is continuous and completes before new path', () => {
   const m = new LiveMotion();
   m.set(frame(), 0);
-  m.set(frame({turnNo:2, mice:[mouse([1,0])], bot_paths:{m:[[1,0],[1,1]]}}), 250);
+  m.set(frame({turnNo:2, mice:[mouse([1,0])], bot_paths:{m:[[1,0],[1,1]]},bot_command:{mice:[{id:'m',path:[[1,1]]}]}}), 250);
   assert.deepEqual(m.pose('mouse:m', 250).pos, [0.5,0]);
-  assert.deepEqual(m.pose('mouse:m', 300).pos, [0.75,0]);
+  assert.deepEqual(m.pose('mouse:m', 300).pos, [0.6,0]);
   assert.deepEqual(m.pose('mouse:m', 1250).pos, [1,1]);
 });
 
@@ -159,7 +213,7 @@ test('canvas integration: duplicate polling keeps progress, timeline freezes, st
   const element = () => ({style:{}, classList:{add:noop, remove:noop}, addEventListener:noop,
     getContext:()=>ctx, parentElement:{getBoundingClientRect:()=>({width:800,height:600})}});
   let now = 0, reply = {files:[]};
-  const sandbox = {DatsEscapeMotion:{LiveMotion, BallMemory}, console, devicePixelRatio:1,
+  const sandbox = {DatsEscapeMotion:{LiveMotion, BallMemory,observedRoute,sample}, console, devicePixelRatio:1,
     document:{getElementById:id => {if (!elements.has(id)) elements.set(id,element()); return elements.get(id);}},
     window:{addEventListener:noop}, performance:{now:()=>now}, setInterval:noop, clearInterval:noop,
     requestAnimationFrame:noop, fetch: async () => ({ok:true, json:async()=>reply})};

@@ -6,6 +6,62 @@
   const distance = (a, b) => Math.abs(a[0]-b[0]) + Math.abs(a[1]-b[1]);
   const valid = p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite);
   const angle = f => { const d = dirs[f] || [1,0]; return Math.atan2(d[1], d[0]); };
+  const observationMaps = new WeakMap();
+
+  function observationMap(previous,frame) {
+    let map=observationMaps.get(frame);
+    if (!map || map.previousTurn!==previous?.turnNo || map.previousRound!==previous?.roundId) {
+      map={previousTurn:previous?.turnNo,previousRound:previous?.roundId,
+        walls:new Set([...(previous?.explored_walls||[]),...(previous?.walls||[]),...(frame.explored_walls||[]),...(frame.walls||[])].map(String)),
+        floor:new Set([...(previous?.explored_cells||[]),...(previous?.cells||[]),...(frame.explored_cells||[]),...(frame.cells||[])].map(String))};
+      observationMaps.set(frame,map);
+    }
+    return map;
+  }
+
+  function gridRoute(start, end, floor, walls, budget) {
+    if (same(start,end)) return [start.slice()];
+    const queue=[start], parent=new Map([[String(start),null]]), depth=new Map([[String(start),0]]);
+    for (let i=0;i<queue.length && i<5000;i++) {
+      const p=queue[i];
+      if (depth.get(String(p))>=budget) continue;
+      for (const [dx,dy] of Object.values(dirs)) {
+        const q=[p[0]+dx,p[1]+dy], key=String(q);
+        if (parent.has(key) || walls.has(key) || (!same(q,end) && !floor.has(key))) continue;
+        parent.set(key,p);depth.set(key,depth.get(String(p))+1);queue.push(q);
+        if (same(q,end)) {
+          const route=[q];let prev=p;
+          while (prev) { route.push(prev);prev=parent.get(String(prev)); }
+          return route.reverse();
+        }
+      }
+    }
+    return null;
+  }
+
+  function observedRoute(previous, frame, mid) {
+    if (!previous || previous.roundId!==frame.roundId) return null;
+    const before=(previous.mice || []).find(m=>String(m.id)===String(mid));
+    const after=(frame.mice || []).find(m=>String(m.id)===String(mid));
+    const gap=frame.turnNo-previous.turnNo;
+    if (!before || !after || !valid(before.position) || !valid(after.position) || gap<=0 || gap>10) return null;
+    const move=(frame.moves || []).find(m=>String(m.mouseId)===String(mid));
+    if (move?.reason==='teleport') return null;
+    const budget=gap===1 && Number.isFinite(move?.steps) ? move.steps
+      : Math.min(100,Math.max(Number(before.speed)||5,Number(after.speed)||5,13)*gap);
+    const {floor,walls}=observationMap(previous,frame);
+    const action=(previous.bot_command?.mice || []).find(a=>String(a.id)===String(mid));
+    let plan=(action?.path || previous.bot_paths?.[mid] || []).slice();
+    if (same(plan[0],before.position)) plan.shift();
+    if (action?.target) plan.pop();
+    const route=[before.position];
+    for (const p of plan.slice(0,budget)) {
+      if (!valid(p) || distance(route.at(-1),p)!==1 || walls.has(String(p))) break;
+      route.push(p);
+      if (same(p,after.position)) return route;
+    }
+    return gridRoute(before.position,after.position,floor,walls,budget);
+  }
 
   function sample(route, fraction, facing, keepFacing = false) {
     let remaining = route.slice(1).reduce((s, p, i) => s + distance(route[i], p), 0)
@@ -94,7 +150,7 @@
 
   class LiveMotion {
     constructor() { this.reset(); }
-    reset() { this.tracks = new Map(); this.frame = null; this.started = 0; this.duration = 1333; this.tickMs = 1333; this.balls = new BallMemory(); }
+    reset() { this.tracks = new Map(); this.frame = null; this.started = 0; this.duration = 1500; this.tickMs = 1500; this.balls = new BallMemory(); }
     ballsAt(now) {
       return this.balls.poses((Number(this.frame?.turnNo) || 0) + Math.max(0, now-this.started)/this.tickMs);
     }
@@ -102,20 +158,21 @@
       const t = this.tracks.get(key);
       if (!t) return null;
       const elapsed = Math.max(0, now-this.started);
-      if (t.correction && elapsed < 100) return sample(t.correction, elapsed/100, t.facing, true);
-      return sample(t.route, (elapsed-(t.correction ? 100 : 0))/t.duration, t.facing, t.dash);
+      if (t.correction && elapsed < t.correctionMs) return sample(t.correction, elapsed/t.correctionMs, t.facing);
+      return sample(t.route, (elapsed-(t.correction ? t.correctionMs : 0))/t.duration, t.facing, t.dash);
     }
     set(frame, now, reset = false) {
       const previous = !reset && this.frame && this.frame.roundId === frame.roundId ? this.frame : null;
       const oldTracks = previous ? this.tracks : new Map();
       const oldPoses = new Map([...oldTracks.keys()].map(k => [k, this.pose(k, now)]));
       const gap = previous ? frame.turnNo-previous.turnNo : 0;
-      const inferred = gap > 0 ? (now-this.started)/gap : 1333;
-      if (!previous || gap < 0) this.tickMs = 1333;
+      const inferred = gap > 0 ? (now-this.started)/gap : 1500;
+      if (!previous || gap < 0) this.tickMs = 1500;
       else if (gap > 0 && inferred >= 900 && inferred <= 5000) this.tickMs = this.tickMs*0.75 + inferred*0.25;
       this.balls.set(frame, !previous);
-      const remaining = Number(frame.nextTurnIn)*1000;
-      this.duration = Math.max(100, Math.min(5000, remaining > 0 ? remaining : inferred));
+      const hint=Number(frame.bot_tick_ms);
+      if (hint>=900 && hint<=5000) this.tickMs=hint;
+      this.duration = Math.max(900, Math.min(5000,this.tickMs));
       const walls = new Set([...(frame.explored_walls || []), ...(frame.walls || [])].map(String));
       const floor = new Set([...(frame.explored_cells || []), ...(frame.cells || [])].map(String));
       const traps = new Set((frame.known_static_traps || []).filter(t => t.active).map(t => String(t.position)));
@@ -131,10 +188,39 @@
         // Never glide a correction diagonally through maze corners or across teleports.
         const teleported = key.startsWith("mouse:") && (frame.moves || []).some(m =>
           `mouse:${m.mouseId}` === key && m.reason === "teleport");
-        const correction = !key.startsWith("ball:") && !teleported && gap === 1 && old && distance(old, route[0]) > 0 && distance(old, route[0]) <= 1
+        let correction = key.startsWith("enemy:") && gap === 1 && old && distance(old, route[0]) > 0 && distance(old, route[0]) <= 1
           && (old[0] === route[0][0] || old[1] === route[0][1]) ? [old, route[0]] : null;
+        let correctionMs=100;
+        if (key.startsWith('mouse:') && !teleported && old && gap>0 && gap<=10 && distance(old,route[0])>0) {
+          const actual=observedRoute(previous,frame,String(entity.id));
+          if (actual) {
+            let suffix=null;
+            for (let i=0;i<actual.length-1;i++) {
+              const a=actual[i],b=actual[i+1];
+              if (Math.abs(distance(a,old)+distance(old,b)-distance(a,b))<1e-6) {
+                suffix=[old,...actual.slice(i+1)];break;
+              }
+            }
+            if (!suffix) {
+              const geometry=observationMap(previous,frame);
+              const anchors=old[0]===Math.round(old[0]) ? [[old[0],Math.floor(old[1])],[old[0],Math.ceil(old[1])]]
+                : old[1]===Math.round(old[1]) ? [[Math.floor(old[0]),old[1]],[Math.ceil(old[0]),old[1]]] : [];
+              let bestLength=Infinity;
+              for (const anchor of anchors) {
+                if (geometry.walls.has(String(anchor)) || !geometry.floor.has(String(anchor))) continue;
+                const candidate=gridRoute(anchor,route[0],geometry.floor,geometry.walls,Math.min(100,actual.length+13));
+                const length=candidate ? candidate.length+distance(old,anchor) : Infinity;
+                if (length<bestLength) {suffix=same(old,anchor) ? candidate : [old,...candidate];bestLength=length;}
+              }
+            }
+            if (suffix) {
+              correction=suffix;
+              correctionMs=path.length ? Math.min(400,this.duration*0.25) : Math.min(50000,this.duration*gap);
+            }
+          }
+        }
         const travelFraction = budget > 0 ? (route.length-1)/budget : 1;
-        tracks.set(key, {route, correction, duration: Math.max(1, (this.duration-(correction ? 100 : 0))*travelFraction),
+        tracks.set(key, {route, correction, correctionMs,duration: Math.max(1, (this.duration-(correction ? correctionMs : 0))*travelFraction),
           facing: entity.facing, dash});
       };
       const command = frame.bot_command;
@@ -144,20 +230,9 @@
         const action = actions.get(String(m.id));
         let path = [];
         let dash = false;
-        if (frame.bot_command_accepted !== false && !command?.recall) {
-          if (command) { path = (action?.path || []).slice(); dash = !!action?.target; }
-          else {
-            path = (frame.bot_paths?.[m.id] || []).slice();
-            const end = path[path.length-1];
-            dash = (frame.enemy || []).some(e => same(e.position, end));
-          }
+        if (frame.bot_command_accepted === true && command && !command.recall) {
+          path = (action?.path || []).slice(); dash = !!action?.target;
           if (same(path[0], m.position)) path.shift();
-          // Legacy bot_paths can contain a 20-cell plan, rather than one action.
-          if (!command) {
-            const budget = Math.max(0, Number(m.speed) || 5);
-            if (path.length > budget) dash = false;
-            path = path.slice(0, budget);
-          }
           if (dash) path.pop();
         }
         add(`mouse:${m.id}`, m, path, dash);
@@ -193,6 +268,6 @@
       this.tracks = tracks; this.frame = frame; this.started = now;
     }
   }
-  root.DatsEscapeMotion = {LiveMotion, BallMemory, sample};
+  root.DatsEscapeMotion = {LiveMotion, BallMemory, sample, observedRoute};
   if (typeof module !== "undefined") module.exports = root.DatsEscapeMotion;
 })(globalThis);

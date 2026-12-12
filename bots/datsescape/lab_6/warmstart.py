@@ -6,7 +6,9 @@
 Все наши боты пишут кадры в logs/datsescape/<бот>/<имя раунда>.jsonl, поэтому при старте
 читаем все такие файлы с тем же roundId (от любого бота), сортируем по ходу и прогоняем
 через MapMemory.update и on_update пакетов C/E. Планировщик не вызываем — это быстро.
-Отправленные тогда пути берём из bot_paths прошлого кадра, чтобы слой C отметил пройденные клетки.
+Подтверждённые пути берём из bot_command прошлого кадра. В старых логах
+bot_paths используются только при совпадении исполненного префикса с moves[]
+следующего хода; отклонённые планы не попадают в безопасный слой.
 """
 
 from __future__ import annotations
@@ -92,15 +94,24 @@ def warm_start(memory: Any, logs_root: Path, round_id: str, before_turn: int | N
 
 
 def _replay(memory: Any, frames: list[dict[str, Any]], flags: Any) -> None:
-    for state in frames:
+    for frame_index,state in enumerate(frames):
         memory.update(state)
         if flags.trap_layer:
             traps.on_update(state, memory)
         if flags.evac_goals:
             goals.on_update(state, memory)
-        # Пути, отправленные на этом ходу (bot_paths = [старт, шаг1, ...]) — для разбора moves[] следующего кадра
+        # Feed back only a confirmed command or a legacy prefix whose endpoint
+        # agrees with the next server move result.
         sent: dict[str, list[tuple[int, int]]] = {}
-        for mid, path in (state.get("bot_paths") or {}).items():
-            if isinstance(path, list) and len(path) >= 2:
-                sent[str(mid)] = [tuple(c) for c in path[1:]]
+        if state.get('bot_command_accepted') is True:
+            sent={str(a['id']):[tuple(p) for p in a.get('path',[])]
+                  for a in (state.get('bot_command') or {}).get('mice',[]) if a.get('id')}
+        elif 'bot_command_accepted' not in state and frame_index+1<len(frames):
+            following=frames[frame_index+1]
+            if following.get('turnNo')==state.get('turnNo',0)+1:
+                for move in following.get('moves') or []:
+                    mid=str(move.get('mouseId',''));steps=int(move.get('steps') or 0)
+                    path=(state.get('bot_paths') or {}).get(mid,[])[1:]
+                    if move.get('reason')!='teleport' and 0<steps<=len(path) and path[steps-1]==move.get('position'):
+                        sent[mid]=[tuple(p) for p in path[:steps]]
         memory.last_sent_paths = sent

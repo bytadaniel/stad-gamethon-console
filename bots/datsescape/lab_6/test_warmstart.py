@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,6 +21,19 @@ def frame(rid, turn, pos, cells, bot_paths=None, moves=None):
 
 
 class WarmStartTests(unittest.TestCase):
+    def test_rejected_or_mismatched_paths_do_not_create_false_walls(self) -> None:
+        for rejected in (False,True):
+            first=frame('r1',1,(10,10),[[10,10],[11,10],[12,10],[10,11]],
+                        bot_paths={'m':[[10,10],[11,10],[12,10]]})
+            if rejected:
+                first.update(bot_command={'mice':[{'id':'m','path':[[11,10],[12,10]]}]},
+                             bot_command_accepted=False)
+            following=frame('r1',2,(10,11),[[10,11]],moves=[
+                {'mouseId':'m','steps':1,'position':[10,11],'reason':'wall'}])
+            memory=MapMemory()
+            warmstart._replay(memory,[first,following],SimpleNamespace(trap_layer=False,evac_goals=False))
+            self.assertNotIn((12,10),memory.walls)
+
     def test_restores_map_from_logs_of_any_bot(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
