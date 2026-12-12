@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "bots" / "datsescape" / "ivlvv_cp_1"))
+sys.path.insert(0, str(ROOT / "bots" / "datsescape" / "ivlvv_cp_3"))
 
 import config as bot_config  # noqa: E402
 import planner  # noqa: E402
