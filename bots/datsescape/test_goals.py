@@ -95,8 +95,8 @@ class DetourTests(FlagCase):
         mem = _mem()
         far = (C + 380, C)
         self.assertEqual(goals.max_loot_detour(_mouse("m", far, coins=5), mem, 10, True), 0)
-        self.assertEqual(goals.max_loot_detour(_mouse("m", far, coins=0), mem, 10, False), 7)   # 3 хода
-        self.assertEqual(goals.max_loot_detour(_mouse("m", far, coins=2), mem, 10, False), 5)   # 2 хода
+        self.assertEqual(goals.max_loot_detour(_mouse("m", far, coins=0), mem, 10, False), 10)  # 4 хода
+        self.assertEqual(goals.max_loot_detour(_mouse("m", far, coins=2), mem, 10, False), 7)   # 3 хода
         self.assertEqual(goals.max_loot_detour(_mouse("m", far, coins=2), mem, 10, True), 2)    # 1 ход
         self.assertEqual(goals.max_loot_detour(_mouse("m", far, coins=2), mem, 850, False), 0)  # нет времени
 
@@ -188,6 +188,59 @@ class PlannerIntegrationTests(FlagCase):
         }
         cmd, _ = plan_moves_with_paths(st, MapMemory())
         self.assertFalse(any(c.get("recall") for c in cmd["mice"]))
+
+
+class DeadEndTests(FlagCase):
+    """Тупики: живые test-18 (6b6a 819-835) и test-19 (620-820: 2 мыши с 11 монетами в комнате у выхода)."""
+
+    def _room(self):
+        room = {(x, y) for x in range(100, 106) for y in range(100, 106)}
+        corridor = {(x, 102) for x in range(90, 100)}
+        walls = {(x, y) for x in range(99, 107) for y in (99, 106)} | {(x, y) for x in (99, 106) for y in range(99, 107)}
+        walls -= {(99, 102)}
+        walls |= {(x, y) for x in range(90, 99) for y in (101, 103)}
+        return _mem(cells=room | corridor, walls=walls)
+
+    def test_lingering_in_closed_room_marks_box_not_outside(self) -> None:
+        mem = self._room()
+        loop = [(105, 105), (104, 105), (103, 104), (102, 103), (101, 102), (102, 101), (103, 101), (104, 102)]
+        res = [goals.deadend_update("m", loop[i % len(loop)], mem, 10 + i) for i in range(goals.DEADEND_WINDOW)]
+        self.assertEqual(res, [False] * (goals.DEADEND_WINDOW - 1) + [True])
+        t = 10 + goals.DEADEND_WINDOW
+        self.assertTrue(goals.is_dead(mem, (103, 103), t))
+        self.assertFalse(goals.is_dead(mem, (91, 102), t))  # вне рамки (+MARGIN) — не трогаем
+        self.assertNotIn((89, 102), goals.dead_targets(mem, t))  # фронтир за коридором — живой
+        self.assertFalse(goals.is_dead(mem, (103, 103), t + goals.DEADEND_TTL))
+        pens = {}
+        goals.deadend_penalties(pens, mem, t)
+        self.assertEqual(pens.get((103, 103)), goals.DEADEND_PEN)
+
+    def test_no_mark_when_standing_held_or_progressing(self) -> None:
+        mem = self._room()
+        stand = [goals.deadend_update("a", (103, 103), mem, 10 + i) for i in range(20)]
+        self.assertFalse(any(stand))
+        loop = [(105, 105), (104, 105), (104, 104), (105, 104)]
+        held = [goals.deadend_update("b", loop[i % 4], mem, 10 + i, moving_ok=False) for i in range(20)]
+        self.assertFalse(any(held))
+        cells = [(x, 100) for x in range(100, 200)]
+        mem2 = _mem(cells=cells)
+        prog = [goals.deadend_update("c", (100 + 2 * i, 100), mem2, 10 + i) for i in range(20)]
+        self.assertFalse(any(prog))
+
+    def test_scout_leaves_closed_corner_for_real_frontier(self) -> None:
+        # Комната закрыта стенами со стороны выхода (юго-восток); единственный туман — карман на западе.
+        # Раньше A* «прогрессировал» в ближний к выходу угол (10,4) и мышь крутилась там.
+        cells = {(x, y) for x in range(0, 11) for y in range(0, 5)}
+        walls = {(11, y) for y in range(-1, 6)} | {(x, -1) for x in range(-1, 12)} | {(x, 5) for x in range(-1, 12)}
+        walls |= {(-1, y) for y in range(0, 5) if y != 2} | {(-2, 2)}
+        st = {"roundId": "r-corner", "turnNo": 50, "size": SIZE, "cells": [list(c) for c in cells],
+              "walls": [list(w) for w in walls], "mice": [_mouse("m", (5, 2))]}
+        cfg.configure("all=1")
+        _, paths = plan_moves_with_paths(st, MapMemory())
+        self.assertLess(paths["m"][-1][0], 5, paths["m"])  # к туману на западе, а не в угол (10,4)
+        cfg.configure("all=1,evac_goals=0")
+        _, paths = plan_moves_with_paths(st, MapMemory())
+        self.assertGreater(paths["m"][-1][0], 5, paths["m"])  # legacy: в угол
 
 
 if __name__ == "__main__":

@@ -86,6 +86,61 @@ def heal_command(mouse: dict[str, Any], enemies_visible: bool) -> dict[str, Any]
 
 RETREAT_STUCK_RELEASE = 3  # ходов без движения, после которых RETREAT снова пускает в туман (дорогой)
 
+# Бюджет непроверенных клеток за ход (клетки вне безопасного слоя: видимые непройденные + туман).
+# Замеры test-14..18 (кадр хода -> moves[] следующего): 30 люков на 3268 пройденных непроверенных
+# клеток (~0.9%/клетка) + 24 телепорта (~0.7%); на проверенных — 1 люк на ~19k. Место люка в пути
+# хода равномерно (индексы 0..4: 9/7/3/9/2) — «разгон» внутри хода риск не меняет, риск — на клетку.
+# Глубина (ближе к центру) важна: r < 0.73R — 16/1080 = 1.5%, дальше — 14/2188 = 0.64%.
+# Поэтому здоровой мыши (люк не убьёт) бюджет не режем: медленнее = та же опасность на клетку,
+# но меньше разведки. Режем только тем, кого люк убьёт (hp <= 50 без шапки и сыра): за ход
+# вероятность гибели не выше LETHAL_TURN_RISK, монеты в кармане делят бюджет (гибель теряет и их);
+# если разведывает кто-то другой — носильщик монет и не-разведчик ждут слой (0, после простоя — 1).
+HATCH_P_OUTER = 0.0065     # вероятность люка на непроверенной клетке, r >= DEEP_FRAC * R
+HATCH_P_DEEP = 0.015       # то же глубже (r < DEEP_FRAC * R)
+DEEP_FRAC = 0.73           # граница «глубины» в долях радиуса карты (r=300 при R≈411)
+LETHAL_TURN_RISK = 0.02    # допустимая вероятность гибели за ход: снаружи 3 клетки, глубже 1
+
+
+def is_lethal(mouse: dict[str, Any]) -> bool:
+    """Следующий люк убьёт: hp <= 50, нет шапки и нечем лечиться (= RETREAT)."""
+    return is_retreat(mouse)
+
+
+def unverified_budget(
+    mouse: dict[str, Any], r_frac: float, others_pioneer: bool, stuck: int, out_of_time: bool = False,
+    explorer: bool = True,
+) -> int | None:
+    """Сколько непроверенных клеток мышь может пройти за ход (None — без ограничения).
+
+    r_frac — расстояние до центра в долях радиуса карты; others_pioneer — в отряде есть кому
+    проверять клетки (живой разведчик, которого люк не убьёт): тогда носильщик монет с hp <= 50
+    ждёт слой (0), а не лезет сам; stuck — ходов на месте (после RETREAT_STUCK_RELEASE даём 1);
+    out_of_time — монеты иначе не успеют к выходу: не режем. explorer — назначенный разведчик
+    (False — SOLO и т.п.): если разведывает кто-то другой, мышь с hp <= 50 тоже ждёт слой (0),
+    чтобы под риском был один «расходный» разведчик, а не весь раненый отряд (test-18, 770-830).
+    """
+    if not is_lethal(mouse) or out_of_time:
+        return None
+    pocket = mouse.get("pocket") or {}
+    coins = int(pocket.get("coins", 0) or 0) if isinstance(pocket, dict) else 0
+    if others_pioneer and (coins > 0 or not explorer):
+        return 1 if stuck >= RETREAT_STUCK_RELEASE else 0
+    p = HATCH_P_DEEP if r_frac < DEEP_FRAC else HATCH_P_OUTER
+    return max(1, int(LETHAL_TURN_RISK / (p * (1 + coins)) + 1e-9))
+
+
+def trim_unverified(path: list[Any], safe: Any, budget: int | None) -> list[Any]:
+    """Обрезает путь перед (budget+1)-й клеткой вне безопасного слоя."""
+    if budget is None:
+        return path
+    n = 0
+    for i, c in enumerate(path):
+        if c not in safe:
+            n += 1
+            if n > budget:
+                return path[:i]
+    return path
+
 
 def adjust_costs(costs: Any, mouse: dict[str, Any], memory: Any = None) -> None:
     """Меняет PathCosts мыши на месте (риск тумана от HP, запрет тумана).

@@ -27,11 +27,12 @@ import math
 from typing import Any
 
 try:  # пакетный и скриптовый запуск
-    from . import balls, column, goals, hp_policy, traps
+    from . import balls, column, combat, goals, hp_policy, traps  # E: combat
     from . import config as cfg
 except ImportError:  # pragma: no cover
     import balls  # type: ignore[no-redef]
     import column  # type: ignore[no-redef]
+    import combat  # type: ignore[no-redef]  # E:
     import config as cfg  # type: ignore[no-redef]
     import goals  # type: ignore[no-redef]
     import hp_policy  # type: ignore[no-redef]
@@ -737,6 +738,32 @@ def _must_evacuate(m: dict[str, Any], memory: "MapMemory", turn_no: int) -> bool
     )
 
 
+def _unverified_budget(
+    m: dict[str, Any], memory: "MapMemory", turn_no: int, others: set[str], explorer: bool = True
+) -> int | None:
+    """D: hp_policy.unverified_budget с глубиной (доля радиуса карты) и запасом времени из goals."""
+    pos = _pt(m.get("position")) or memory.exit_pos
+    r_frac = 1.0
+    out_of_time = False
+    if cfg.FLAGS.evac_goals:
+        r_frac = math.hypot(pos[0] - memory.exit_pos[0], pos[1] - memory.exit_pos[1]) / max(1.0, goals.map_radius(memory))
+        coins, _ = _pocket_counts(m)
+        out_of_time = goals._out_of_time(coins, goals.est_turns_to_exit(m, memory), turn_no)
+    stuck = int(memory.stuck_turns.get(str(m.get("id", "")), 0))
+    return hp_policy.unverified_budget(m, r_frac, bool(others), stuck, out_of_time, explorer)
+
+
+def _touches_fog(cell: Vec2, memory: "MapMemory") -> bool:
+    """Клетка в тумане или соседствует с туманом (неизвестная клетка, не стена)."""
+    if cell not in memory.cells:
+        return True
+    for dx, dy in ORTHO_STEPS:
+        nb = (cell[0] + dx, cell[1] + dy)
+        if nb not in memory.cells and nb not in memory.walls:
+            return True
+    return False
+
+
 def _choose_inward_path(
     pos: Vec2,
     mid: str,
@@ -795,8 +822,16 @@ def _choose_inward_path(
             max_expansions=max_expansions,
         )
         start_h = manhattan(pos, memory.exit_pos)
+        # D: «прогресс», упирающийся в помеченный тупик или в известную клетку без тумана рядом
+        # (A* упёрся в стену закрытой комнаты), — не прогресс: иначе мышь снова идёт в ближний к выходу
+        # угол кармана и «красит» комнату (живой test-19, 620-820: 2 мыши с 11 монетами 200 ходов)
+        dead_end = bool(path) and cfg.FLAGS.evac_goals and (
+            goals.is_dead(memory, path[-1], turn_no)
+            or (not (costs and costs.forbid_fog) and not goals.on_exit_route(memory, path[-1])
+                and not _touches_fog(path[-1], memory))
+        )
         # Если дошли до выхода или заметно приблизились — используем A* по магистрали
-        if reached or (path and best_h <= start_h - 4):
+        if reached or (path and best_h <= start_h - 4 and not dead_end):
             return path
 
     # Фаза B: мышь упёрлась в длинную стену кольца или зациклилась — ищем ворота и фиксируем цель на 5 ходов
@@ -941,7 +976,9 @@ def _trim_path_for_loot(
         elif cell in memory.equipment:
             eq_type, raw_eq = memory.equipment[cell]
             if eq_type == "bags":
-                if _bag_value(raw_eq, eq_map, need_cheese) > 0 and (
+                if column.hidden_bag_value(cell, {"pocket": {"coins": coins}, "equipment": eq_map}, memory) > 0:
+                    has_useful = True  # D: скрытое содержимое — подбор только в конце пути
+                elif _bag_value(raw_eq, eq_map, need_cheese) > 0 and (
                     (coins < coin_cap and int(raw_eq.get("coins", 0) or 0) > 0)
                     or (need_cheese and int(raw_eq.get("cheese", 0) or 0) > 0)
                     or any(
@@ -1002,6 +1039,7 @@ def plan_moves_with_paths(
     flags = cfg.FLAGS
 
     mice = state.get("mice") or []
+    column.note_bag_visits(memory, mice, int(state.get("turnNo") or 0))  # D: мешок со скрытым содержимым, проверенный мышью
     enemies = state.get("enemy") or []
     turn_no = int(state.get("turnNo") or 0)
     if flags.trap_layer:
@@ -1057,6 +1095,8 @@ def plan_moves_with_paths(
             if ef is not None:
                 for step in range(1, 6):
                     enemy_threat_cells.add((ep[0] + ef[0] * step, ep[1] + ef[1] * step))
+    # E: угрозы (видимые + недавно ушедшие из вида), липкий единственный ответчик
+    combat_ctx = combat.on_update(state, memory, mice, turn_no) if flags.combat else None
 
     claimed_targets: set[Vec2] = set()
     scout_paths: dict[str, list[Vec2]] = {}  # D: полные пути разведчиков этого хода (расхождение второго)
@@ -1101,6 +1141,11 @@ def plan_moves_with_paths(
     if column_plan is not None:  # D: стабильный порядок — разведчик планирует первым
         ordered = column.order(column_plan, ordered, memory)
 
+    # D: кто может проверять клетки за других (бюджет риска hp_policy.unverified_budget)
+    pioneers = {str(m.get("id", "")) for m in mice if column.can_scout(m)}
+    if column_plan is not None:
+        pioneers |= set(column_plan.scouts)  # запасной разведчик (hp <= 50) тоже «проверяет за других»
+
     # --- E: отзыв всего отряда ---
     squad_recall = goals.squad_recall(mice, memory, turn_no) if flags.evac_goals else None
     if squad_recall:
@@ -1114,9 +1159,9 @@ def plan_moves_with_paths(
         role, r_weights = role_profiles.get(mid, ("SCOUT", {"explore": 0.8, "loot": 0.5, "evac": 0.2, "guard": 0.2}))
         memory.mouse_roles[mid] = role
         col_role = column.role_of(column_plan, mid) if column_plan is not None else None  # D:
-        if col_role is not None:  # D: метка SCOUT/FOLLOWER; разведчик ведёт себя как PATHFINDER
+        if col_role is not None:  # D: метка SCOUT/FOLLOWER/SOLO; разведчик и SOLO ведут себя как PATHFINDER
             memory.mouse_roles[mid] = col_role
-            role = "PATHFINDER" if col_role == column.SCOUT else col_role
+            role = "PATHFINDER" if col_role in (column.SCOUT, column.SOLO) else col_role
 
         # Детектор застревания и пинг-понга (осцилляция между 2-4 клетками)
         trail = memory.recent_trail.setdefault(mid, deque(maxlen=12))
@@ -1133,6 +1178,13 @@ def plan_moves_with_paths(
         memory.last_pos[mid] = pos
         recent_set = set(trail) - {pos}
         mouse_failed = {c for c, exp in memory.failed_targets.get(mid, {}).items() if exp > turn_no}
+        # D: тупики — мышь, которая сама выбирает путь (не ведомый), крутится в исчерпанном кармане:
+        # район помечается, туман на его границе — проваленные цели, этот ход — сразу фронтир
+        dead_linger = False
+        if flags.evac_goals and col_role != column.FOLLOWER:
+            held = (getattr(memory, "column_state", None) or {}).get("leash", {}).get(mid, {}).get("held", 0)
+            dead_linger = goals.deadend_update(mid, pos, memory, turn_no, moving_ok=not held)
+            mouse_failed |= goals.dead_targets(memory, turn_no)
 
         hp = int(m.get("hp", 100))
         speed = max(1, int(m.get("speed", 5)))
@@ -1189,6 +1241,8 @@ def plan_moves_with_paths(
             hp_policy.adjust_penalties(penalties, m, memory)
         if col_role == column.SCOUT:  # D: второй разведчик не идёт путём ведущего
             column.diverge_penalties(column_plan, mid, penalties, scout_paths, memory)
+        if flags.evac_goals and col_role != column.FOLLOWER:  # D: штраф помеченных тупиков
+            goals.deadend_penalties(penalties, memory, turn_no)
 
         # Союзники могут проходить друг сквозь друга по пути, запрещаем только клетки уже стоящих на месте мышей
         base_avoid_without_tp = active_pits | hard_balls | stationary_cells
@@ -1233,7 +1287,10 @@ def plan_moves_with_paths(
                     and hp >= 85
                     and exp_dmg >= 20
                 )
-                if not (is_free_kill or is_rich_target or is_guardian_brawl or is_safe_brawl):
+                if combat_ctx is not None:  # E: дерётся один ответчик; монетоносцы и hp<=50 — никогда
+                    if not combat.dash_ok(combat_ctx, m, en, exp_dmg, stop_cell):
+                        continue
+                elif not (is_free_kill or is_rich_target or is_guardian_brawl or is_safe_brawl):
                     continue
                 if pos == stop_cell:
                     full = [ep]
@@ -1289,6 +1346,8 @@ def plan_moves_with_paths(
         full_path: list[Vec2] = []
         # D: второй разведчик — урезанный A* к выходу (два A* по 5000 раскрытий удваивали время хода)
         inward_cap = column.SECOND_SCOUT_EXPANSIONS if column.is_second_scout(column_plan, mid) else 5000
+        if col_role == column.SOLO:  # D: SOLO-мышей бывает 3-4 — урезанный A*, иначе пики хода (test-19)
+            inward_cap = column.SECOND_SCOUT_EXPANSIONS
         # D: ведомый идёт только по безопасному слою (лут -> выход -> за разведчиком)
         col_path = column.follower_path(
             column_plan, m, memory, mouse_hard_avoid, penalties, claimed_targets, bool(must_evacuate)
@@ -1297,7 +1356,7 @@ def plan_moves_with_paths(
             full_path = col_path
             if full_path:
                 memory.last_goal[mid] = full_path[-1]
-        elif is_oscillating or memory.stuck_turns.get(mid, 0) >= 3:
+        elif is_oscillating or dead_linger or memory.stuck_turns.get(mid, 0) >= 3:
             memory.locked_goal.pop(mid, None)
             full_path = _choose_inward_path(
                 pos,
@@ -1344,7 +1403,10 @@ def plan_moves_with_paths(
                     if eq_pos in claimed_targets or eq_pos in mouse_hard_avoid or eq_pos in mouse_failed:
                         continue
                     if manhattan(pos, eq_pos) <= max(2, max_loot_dist):
-                        if eq_type == "bags" and _bag_value(raw_eq, eq_map, cheese < cheese_cap) > 0 and int(raw_eq.get("coins", 0) or 0) > 0:
+                        if eq_type == "bags" and (
+                            (_bag_value(raw_eq, eq_map, cheese < cheese_cap) > 0 and int(raw_eq.get("coins", 0) or 0) > 0)
+                            or column.hidden_bag_value(eq_pos, m, memory) > 0  # D: скрытое содержимое
+                        ):
                             opportunistic_goal = eq_pos
                             break
                         if eq_type == "boots" and int(eq_map.get("boots", 0) or 0) <= 0:
@@ -1370,7 +1432,7 @@ def plan_moves_with_paths(
             else:
                 full_path = _choose_inward_path(
                     pos, mid, memory, mouse_hard_avoid, penalties, claimed_targets, mouse_failed, turn_no=turn_no,
-                    costs=path_costs,
+                    costs=path_costs, max_expansions=inward_cap,
                 )
                 if full_path:
                     memory.last_goal[mid] = full_path[-1]
@@ -1385,7 +1447,7 @@ def plan_moves_with_paths(
                 if d > max_loot_dist and not death_drop_mode:
                     continue
                 if eq_type == "bags":
-                    val = _bag_value(raw_eq, eq_map, need_cheese)
+                    val = _bag_value(raw_eq, eq_map, need_cheese) or column.hidden_bag_value(eq_pos, m, memory)  # D:
                     if val <= 0:
                         continue
                 else:
@@ -1449,6 +1511,11 @@ def plan_moves_with_paths(
         if col_role == column.SCOUT:  # D:
             scout_paths[mid] = full_path
         step_path = full_path[:speed]
+        if flags.hp_policy and col_role != column.FOLLOWER:  # D: бюджет непроверенных клеток за ход (люк убьёт)
+            step_path = hp_policy.trim_unverified(
+                step_path, column.safe_layer(memory),
+                _unverified_budget(m, memory, turn_no, pioneers - {mid}, explorer=col_role in (None, column.SCOUT)),
+            )
         if col_role == column.SCOUT and not must_evacuate:  # D: поводок — не отрываться от ведомых
             step_path = column.leash_trim(column_plan, mid, step_path, memory)
 
@@ -1495,6 +1562,12 @@ def plan_moves_with_paths(
                 aside_candidates.sort(key=lambda x: x[0])
                 step_path = [aside_candidates[0][1]]
 
+        if combat_ctx is not None:  # E: конечная клетка хода вне досягаемости врагов, не на клетках союзников
+            step_path = combat.evade(
+                combat_ctx, m, pos, step_path, speed, memory,
+                mouse_hard_avoid | enemy_positions | stationary_cells, blocked_stops | reserved_ends, column.safe_layer(memory),
+            )
+
         if step_path:
             reserved_ends.add(step_path[-1])
             all_positions.pop(mid, None)
@@ -1513,6 +1586,7 @@ def plan_moves_with_paths(
                     break
             if best_dir is None:
                 best_dir = (memory.exit_pos[0] - pos[0], memory.exit_pos[1] - pos[1])
+            best_dir = combat.brace_dir(combat_ctx, pos) or best_dir  # E: стоим — лицом к угрозе (лоб 20, не спина 50)
             if best_dir != (0, 0):
                 commands.append({"id": mid, "facing": _dir_name(best_dir[0], best_dir[1])})
 

@@ -97,7 +97,8 @@ class ScoutSelectionTests(ColumnTestBase):
         self.assertEqual(column.plan_turn(mice, self._mem(), 1).scouts, ["a"])  # все в RETREAT: без монет, здоровее
 
     def test_scout_count_by_squad_size(self) -> None:
-        for n, want in ((1, 1), (2, 1), (3, 2), (5, 2), (8, 2)):
+        # 2 мыши — оба разведчики (раньше 1 + ведомый: живой test-18, ведомый отставал и стоял)
+        for n, want in ((1, 1), (2, 2), (3, 2), (5, 2), (8, 2)):
             mice = [mouse(f"m{i}", (i, 0)) for i in range(n)]
             self.assertEqual(len(column.plan_turn(mice, self._mem(), 1).scouts), want, n)
 
@@ -190,7 +191,7 @@ class FollowerMovementTests(ColumnTestBase):
         trail = {(x, 1) for x in range(0, 31)}
         mem = self._mem(trail)
         # C сказал, что безопасен только участок x<=2: ведомый дальше не идёт
-        mice = [mouse("s", (30, 1), cap=1), mouse("f0", (0, 1))]
+        mice = [mouse("s", (30, 1), cap=1), mouse("f0", (0, 1), coins=column.SCOUT_DROP_COINS)]
         st = self._corridor_state(mice)
         mem.update(st)
         override = {(x, 1) for x in range(0, 3)}
@@ -265,6 +266,17 @@ class LeashTests(ColumnTestBase):
         self.assertEqual(outs[0], [])
         self.assertEqual(outs[-1], path)
 
+    def test_leash_released_when_follower_oscillates(self) -> None:
+        # живой test-21: ведомый на качелях (разрыв 12/11/12/11...) обнулял счётчик — разведчик стоял вечно
+        mem = self._mem()
+        path = [(13, 1)]
+        outs = []
+        for i in range(2 * column.LEASH_STALL_TURNS + 2):
+            plan = self._plan(mem, (12, 1), [(i % 2, 1)])
+            outs.append(column.leash_trim(plan, "s", list(path), mem))
+        self.assertEqual(outs[0], [])
+        self.assertEqual(outs[-1], path)
+
     def test_planner_scout_held_and_followers_close_gap(self) -> None:
         mem = MapMemory()
         mem.round_id = "r-col"
@@ -287,7 +299,7 @@ class LeashTests(ColumnTestBase):
         mem.verified_safe.update((5, y) for y in range(1, 3))
         mem.cells.update(mem.verified_safe)
         mem.coins[(5, 2)] = 1  # лут в 5 шагах — при догонялках не берём
-        mice = [mouse("s", (30, 1), cap=1), mouse("f0", (0, 1))]
+        mice = [mouse("s", (30, 1), cap=1), mouse("f0", (0, 1), coins=column.SCOUT_DROP_COINS)]
         plan = column.plan_turn(mice, mem, 50)
         path = column.follower_path(plan, mice[1], mem, set(), {}, set(), False)
         self.assertNotIn((5, 2), path)
@@ -438,7 +450,8 @@ class FollowerUnstuckTests(ColumnTestBase):
         mem.verified_safe.update(layer)
         mem.cells.update(layer)
         mem.cells.update(unverified)
-        mice = [mouse("s", scout, cap=1), mouse("f0", follower)]
+        # f0 с монетами — не разведчик (иначе при 2 мышах оба разведчики)
+        mice = [mouse("s", scout, cap=1), mouse("f0", follower, coins=column.SCOUT_DROP_COINS)]
         plan = column.plan_turn(mice, mem, turn)
         return mem, plan, mice[1]
 
@@ -490,6 +503,91 @@ class FollowerUnstuckTests(ColumnTestBase):
         mem.known_traps[tp] = mem.known_teleports[tp] = 10
         mem.teleport_outcomes[tp] = [(0, 30)]
         self.assertNotIn(tp, column.follower_path(plan, f, mem, {tp}, {}, set(), False))
+
+
+class SoloTests(ColumnTestBase):
+    """Живые test-18 (760-830) и test-19 (490-820): ведомые стояли далеко от разведчика / у тумана."""
+
+    def _mem(self) -> MapMemory:
+        mem = MapMemory()
+        mem.round_id = "r-solo"
+        mem.exit_pos = (455, 455)
+        mem.cells.update((x, y) for x in range(0, 121) for y in range(0, 3))
+        return mem
+
+    def test_far_follower_is_solo_not_leash_anchor(self) -> None:
+        mem = self._mem()
+        mice = [mouse("s", (100, 1), hp=60), mouse("f", (0, 1), coins=2), mouse("g", (95, 1), coins=2)]
+        plan = column.plan_turn(mice, mem, 1)
+        self.assertEqual(plan.scouts, ["s"])
+        self.assertEqual(plan.solo, {"f"})  # 100 шагов по известным клеткам > FAR_FOLLOWER_DIST
+        self.assertEqual(plan.followers, {"g"})
+        self.assertEqual(column.role_of(plan, "f"), column.SOLO)
+        # поводок — только от g
+        self.assertEqual(column.leash_trim(plan, "s", [(101, 1)], mem), [(101, 1)])
+        # вернулся к разведчику (<= LEASH) — снова ведомый
+        mice[1] = mouse("f", (92, 1), coins=2)
+        self.assertNotIn("f", column.plan_turn(mice, mem, 2).solo)
+
+    def test_stalled_follower_and_evacuee_become_solo(self) -> None:
+        mem = self._mem()
+        mice = [mouse("s", (40, 1), hp=60), mouse("f", (15, 1), coins=2), mouse("e", (39, 0), coins=5)]
+        solo_at = {}
+        for t in range(1, 8):
+            plan = column.plan_turn(mice, mem, t, {"e"})
+            for mid in plan.solo:
+                solo_at.setdefault(mid, t)
+        # f стоит в 25 > 2*LEASH клетках: SOLO после FOLLOWER_IDLE_TURNS ходов на месте;
+        # эвакуант e рядом с разведчиком, но стоит — SOLO после EVAC_IDLE_TURNS и не возвращается
+        self.assertEqual(solo_at["f"], 1 + column.FOLLOWER_IDLE_TURNS)
+        self.assertEqual(solo_at["e"], 1 + column.EVAC_IDLE_TURNS)
+        self.assertIn("e", plan.solo)
+
+    def test_close_waiting_follower_stays_in_column(self) -> None:
+        mem = self._mem()
+        mice = [mouse("s", (12, 1), hp=60), mouse("f", (0, 1), coins=2)]
+        for t in range(1, 10):
+            plan = column.plan_turn(mice, mem, t)
+        self.assertEqual(plan.followers, {"f"})
+
+    def test_fallback_scout_sticky_and_never_evacuee(self) -> None:
+        # живой test-18 (770-830): все hp 50 без сыра — запасной разведчик скакал между 112f и 6b6a
+        mem = self._mem()
+        mice = [mouse("a", (10, 1), hp=50), mouse("b", (11, 1), hp=50), mouse("c", (12, 1), hp=50)]
+        first = column.plan_turn(mice, mem, 1).scouts
+        self.assertEqual(len(first), 1)
+        for t in range(2, 12):
+            moved = [mouse(m["id"], ((t * 7 + i * 13) % 100, 1), hp=50) for i, m in enumerate(mice)]
+            self.assertEqual(column.plan_turn(moved, mem, t).scouts, first)
+        # живой test-19: эвакуант с полным карманом запасным не становится; все эвакуируются — разведчика нет
+        mem = self._mem()
+        mice = [mouse("a", (10, 1), coins=5), mouse("b", (11, 1), coins=5)]
+        plan = column.plan_turn(mice, mem, 1, {"a", "b"})
+        self.assertEqual(plan.scouts, [])
+        self.assertEqual(plan.solo, {"a", "b"})
+
+    def test_retreat_scout_and_solo_may_enter_fog(self) -> None:
+        from planner import PathCosts
+        mem = self._mem()
+        mice = [mouse("a", (10, 1), hp=50), mouse("b", (100, 1), hp=50, coins=2), mouse("c", (11, 1), hp=50, coins=2)]
+        plan = column.plan_turn(mice, mem, 1)
+        self.assertEqual(plan.scouts, ["a"])
+        self.assertEqual(plan.solo, {"b"})
+        for mid, forbid in (("a", False), ("b", False), ("c", True)):
+            costs = PathCosts(forbid_fog=True)
+            column.adjust_costs(plan, next(m for m in mice if m["id"] == mid), costs, mem)
+            self.assertEqual(costs.forbid_fog, forbid, mid)
+
+    def test_planner_far_follower_moves(self) -> None:
+        # ведомый в 100 клетках от разведчика, слоя к нему нет: раньше стоял (follower_path -> []), теперь SOLO и идёт
+        bot_config.configure("all=1")
+        mem = MapMemory()
+        mice = [mouse("s", (100, 1), hp=60), mouse("f", (0, 1), coins=2), mouse("g", (99, 1), coins=2)]
+        st = {"roundId": "r-solo-p", "turnNo": 50, "size": [911, 911],
+              "cells": [[x, y] for x in range(0, 121) for y in range(0, 3)], "mice": mice}
+        _, paths = plan_moves_with_paths(st, mem)
+        self.assertEqual(mem.mouse_roles["f"], column.SOLO)
+        self.assertTrue(paths.get("f") and len(paths["f"]) > 1, "far follower must not stand")
 
 
 if __name__ == "__main__":

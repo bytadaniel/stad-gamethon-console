@@ -32,6 +32,19 @@ TIME_MARGIN = 15
 RESPAWN_DELAY = 5
 RECALL_HP = 50
 RECALL_MIN_TURNS = 40   # отзываем только далеко (>= 40 ходов до центра)
+# Тупики (мышь крутится на месте в исчерпанном кармане, живые test-17/18)
+# Крюк за лутом в ходах туда-обратно (радиус = budget*speed//2). Было 3/2 (7/5 клеток): в test-20..22
+# монет на земле почти нет, лут — мешки; разведчик проходил мимо мешков в 6-10 клетках (test-20: 26 кадров
+# «мешок в 8 клетках, крюк 5»). Пустой карман и запас времени — 4 хода (10 клеток), иначе 3 (7).
+LOOT_BUDGET_EMPTY = 4
+LOOT_BUDGET = 3
+DEADEND_WINDOW = 12     # окно истории позиций мыши, ходов подряд
+DEADEND_BOX = 20        # ... все позиции окна в рамке не больше 20x20 клеток (комната test-19: 19x13)
+DEADEND_MIN_MOVES = 6   # ... и мышь реально ходила (ожидание на поводке/лечение — не тупик)
+DEADEND_PROGRESS = 3    # ... и лучшая оценка пути до выхода за окно не улучшилась на столько клеток
+DEADEND_MARGIN = 3      # помечаем известные клетки рамки окна, расширенной на столько клеток
+DEADEND_TTL = 60        # ходов держим пометку
+DEADEND_PEN = 3.0       # штраф A* за клетку помеченного района (выйти можно, заходить невыгодно)
 
 
 class _GoalState:
@@ -47,6 +60,9 @@ class _GoalState:
         self.field: dict = {}
         self.field_turn = -10**9
         self.max_r = 0.0
+        self.hist: dict = {}          # mid -> [(turn, pos)] для детектора тупиков
+        self.dead_cells: dict = {}    # клетка исчерпанного района -> ход истечения
+        self.dead_targets: dict = {}  # клетка тумана-фронтира, к которой мышь не смогла пробиться -> истечение
 
 
 def _gs(memory: Any) -> _GoalState:
@@ -145,6 +161,11 @@ def _exit_field(memory: Any) -> dict:
     return dist
 
 
+def on_exit_route(memory: Any, cell: Any) -> bool:
+    """Клетка связана с выходом известными клетками (поле BFS): путь по ней к выходу — не тупик."""
+    return cell in _gs(memory).field
+
+
 def est_cells_to_exit(pos: Any, memory: Any) -> float:
     st = _gs(memory)
     d = st.field.get(pos)
@@ -241,9 +262,9 @@ def max_loot_detour(mouse: dict[str, Any], memory: Any, turn_no: int, must_evac:
     if must_evac or in_inner_zone(pos, memory):
         budget = 1
     elif coins == 0 and turns_left(turn_no) > 2 * est + 100:
-        budget = 3
+        budget = LOOT_BUDGET_EMPTY
     else:
-        budget = 2
+        budget = LOOT_BUDGET
     radius = budget * speed // 2
     # Сапоги ускоряют весь путь до центра на 40% — за ними до 2 ходов в одну сторону
     eq = mouse.get("equipment") if isinstance(mouse.get("equipment"), dict) else {}
@@ -256,3 +277,91 @@ def max_loot_detour(mouse: dict[str, Any], memory: Any, turn_no: int, must_evac:
                 radius = max(radius, reach)
                 break
     return radius
+
+
+# ---------------------------------------------------------------- тупики
+def deadend_update(mid: str, pos: Any, memory: Any, turn_no: int, moving_ok: bool = True) -> bool:
+    """Детектор «крутится в кармане». True — на этом ходу район помечен (мышь должна уходить).
+
+    Окно DEADEND_WINDOW ходов подряд: рамка позиций <= DEADEND_BOX, ходов с движением >=
+    DEADEND_MIN_MOVES, лучшая оценка пути до выхода (поле BFS) не улучшилась на DEADEND_PROGRESS.
+    Тогда район (BFS по известным клеткам в рамке окна + DEADEND_MARGIN) помечается: клетки — штраф DEADEND_PEN и
+    запрет считать их «прогрессом» A* к выходу; туман на его границе — проваленные цели фронтира.
+    moving_ok=False (держат на поводке) — окно сбрасывается.
+    """
+    st = _gs(memory)
+    h = st.hist.setdefault(mid, [])
+    if not moving_ok or (h and h[-1][0] != turn_no - 1):
+        h.clear()
+    h.append((turn_no, pos))
+    if len(h) > DEADEND_WINDOW:
+        del h[0]
+    if len(h) < DEADEND_WINDOW:
+        return False
+    xs = [p[0] for _, p in h]
+    ys = [p[1] for _, p in h]
+    if max(xs) - min(xs) > DEADEND_BOX or max(ys) - min(ys) > DEADEND_BOX:
+        return False
+    moves = sum(1 for i in range(1, len(h)) if h[i][1] != h[i - 1][1])
+    if moves < DEADEND_MIN_MOVES:
+        return False
+    best = min(est_cells_to_exit(p, memory) for _, p in h[1:])
+    if est_cells_to_exit(h[0][1], memory) - best >= DEADEND_PROGRESS:
+        return False
+    _mark_region(pos, (min(xs), min(ys), max(xs), max(ys)), memory, turn_no)
+    h.clear()
+    return True
+
+
+def _mark_region(pos: Any, box: tuple, memory: Any, turn_no: int) -> None:
+    """BFS от мыши по известным клеткам внутри рамки окна (+DEADEND_MARGIN): клетки — тупик,
+    туман на границе — проваленные цели (фронтир надо искать вне рамки)."""
+    x0, y0, x1, y1 = box[0] - DEADEND_MARGIN, box[1] - DEADEND_MARGIN, box[2] + DEADEND_MARGIN, box[3] + DEADEND_MARGIN
+    st = _gs(memory)
+    walls, cells, exits = memory.walls, memory.cells, memory.exit_cells
+    exp = turn_no + DEADEND_TTL
+    seen = {pos}
+    q: deque = deque([pos])
+    fog: set = set()
+    while q:
+        cur = q.popleft()
+        x, y = cur
+        for nb in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if nb in seen or nb in walls:
+                continue
+            if nb not in cells:
+                fog.add(nb)
+                continue
+            if not (x0 <= nb[0] <= x1 and y0 <= nb[1] <= y1):
+                continue
+            seen.add(nb)
+            q.append(nb)
+    for c in seen:
+        if c not in exits:
+            st.dead_cells[c] = exp
+    for c in fog:
+        st.dead_targets[c] = exp
+
+
+def _purge(d: dict, turn_no: int) -> None:
+    if len(d) > 4000:
+        for k in [k for k, e in d.items() if e <= turn_no]:
+            del d[k]
+
+
+def is_dead(memory: Any, cell: Any, turn_no: int) -> bool:
+    return _gs(memory).dead_cells.get(cell, -1) > turn_no
+
+
+def dead_targets(memory: Any, turn_no: int) -> set:
+    st = _gs(memory)
+    _purge(st.dead_targets, turn_no)
+    return {c for c, e in st.dead_targets.items() if e > turn_no}
+
+
+def deadend_penalties(penalties: dict, memory: Any, turn_no: int) -> None:
+    st = _gs(memory)
+    _purge(st.dead_cells, turn_no)
+    for c, e in st.dead_cells.items():
+        if e > turn_no:
+            penalties[c] = penalties.get(c, 0.0) + DEADEND_PEN

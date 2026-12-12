@@ -181,5 +181,47 @@ class RetreatPlanningTests(FlagsMixin, unittest.TestCase):
         self.assertEqual(a, b)
 
 
+class UnverifiedBudgetTests(FlagsMixin, unittest.TestCase):
+    """Бюджет непроверенных клеток за ход: режем только тем, кого люк убьёт (замеры в hp_policy)."""
+
+    def test_budget_table(self) -> None:
+        ub = hp_policy.unverified_budget
+        self.assertIsNone(ub(_mouse(100), 0.5, True, 0))
+        self.assertIsNone(ub(_mouse(50, cap=1), 0.5, True, 0))
+        self.assertIsNone(ub(_mouse(50, cheese=1), 0.5, True, 0))
+        lethal = _mouse(50)
+        self.assertEqual(ub(lethal, 0.9, True, 0), 3)  # снаружи: 0.02 / 0.0065
+        self.assertEqual(ub(lethal, 0.5, True, 0), 1)  # глубже: 0.02 / 0.015
+        carrier = dict(_mouse(50), pocket={"coins": 2, "cheese": 0})
+        self.assertEqual(ub(carrier, 0.9, True, 0), 0)  # есть кому проверять — ждём слой
+        self.assertEqual(ub(carrier, 0.9, True, hp_policy.RETREAT_STUCK_RELEASE), 1)
+        self.assertEqual(ub(carrier, 0.9, False, 0), 1)  # некому — сам, медленно
+        self.assertIsNone(ub(carrier, 0.9, True, 0, out_of_time=True))
+        # не назначенный разведчик (SOLO) при живом разведчике — тоже ждёт слой
+        self.assertEqual(ub(lethal, 0.9, True, 0, explorer=False), 0)
+        self.assertEqual(ub(lethal, 0.9, False, 0, explorer=False), 3)
+
+    def test_trim_unverified(self) -> None:
+        safe = {(0, 0), (1, 0), (3, 0)}
+        path = [(1, 0), (2, 0), (3, 0), (4, 0), (5, 0)]
+        self.assertEqual(hp_policy.trim_unverified(path, safe, None), path)
+        self.assertEqual(hp_policy.trim_unverified(path, safe, 0), [(1, 0)])
+        self.assertEqual(hp_policy.trim_unverified(path, safe, 1), [(1, 0), (2, 0), (3, 0)])
+        self.assertEqual(hp_policy.trim_unverified(path, safe, 3), path)
+
+    def test_planner_lethal_explorer_capped_healthy_not(self) -> None:
+        config.configure("all=1")
+        for hp, x, cap in ((50, 20, 3), (50, 200, 1), (100, 20, 5)):
+            mem = MapMemory()
+            st = {"roundId": f"r-ub-{hp}-{x}", "turnNo": 50, "size": [911, 911],
+                  "cells": [[xx, 455] for xx in range(x - 10, x + 40)] + [[x + 300, 455]],
+                  # напарник с полным карманом (иначе одинокую мышь hp 50 отзывают) эвакуируется:
+                  # m-1 — запасной разведчик, единственный, кто проверяет клетки
+                  "mice": [_mouse(hp, pos=(x, 455)), dict(_mouse(100, mid="m-2", pos=(x + 300, 455)),
+                                                         pocket={"coins": 5, "cheese": 0})]}
+            _, paths = plan_moves_with_paths(st, mem)
+            self.assertEqual(len(paths["m-1"]) - 1, cap, (hp, x))
+
+
 if __name__ == "__main__":
     unittest.main()
