@@ -23,9 +23,81 @@
     return {pos: end, angle: !keepFacing && prev ? Math.atan2(end[1]-prev[1], end[0]-prev[0]) : angle(facing)};
   }
 
+  class BallMemory {
+    constructor() { this.reset(); }
+    reset() {
+      this.tracks = new Map(); this.floor = new Set(); this.walls = new Set();
+      this.turn = null; this.roundId = null; this.serial = 0;
+    }
+    predict(track, turn) {
+      if (!track.orbit) {
+        const states = [], seen = new Map();
+        let p = track.position.slice(), d = dirs[track.facing].slice(), cycle = null;
+        while (true) {
+          const key = `${p}:${d}`;
+          if (seen.has(key)) { cycle = seen.get(key); break; }
+          seen.set(key, states.length);
+          states.push({p, d});
+          let next = [p[0]+d[0], p[1]+d[1]];
+          if (this.walls.has(String(next))) {
+            d = [-d[0], -d[1]]; next = [p[0]+d[0], p[1]+d[1]];
+          }
+          if (this.walls.has(String(next)) || !this.floor.has(String(next))) break;
+          p = next;
+        }
+        track.orbit = {states, cycle};
+      }
+      const {states, cycle} = track.orbit;
+      const steps = Math.max(0, (turn-track.turn)*6), whole = Math.floor(steps);
+      const at = i => states[i < states.length ? i : cycle === null ? states.length-1
+        : cycle + (i-cycle) % (states.length-cycle)];
+      const a = at(whole), b = at(whole+1), fraction = steps-whole;
+      const dx = b.p[0]-a.p[0], dy = b.p[1]-a.p[1];
+      return {pos:[a.p[0]+dx*fraction, a.p[1]+dy*fraction],
+        angle: Math.atan2(dy || (dx ? 0 : a.d[1]), dx || (dy ? 0 : a.d[0]))};
+    }
+    set(frame, reset = false) {
+      const turn = Number(frame.turnNo) || 0;
+      if (reset || this.roundId !== frame.roundId || (this.turn !== null && turn < this.turn)) this.reset();
+      this.roundId = frame.roundId; this.turn = turn;
+      for (const p of [...(frame.explored_cells || []), ...(frame.cells || [])]) this.floor.add(String(p));
+      for (const p of [...(frame.explored_walls || []), ...(frame.walls || [])]) this.walls.add(String(p));
+      for (const track of this.tracks.values()) { track.orbit = null; track.visible = false; }
+      const unmatched = new Set(this.tracks.keys());
+      for (const ball of frame.traps || []) {
+        if (!valid(ball.position) || !dirs[ball.facing] || (ball.type && ball.type !== "ball")) continue;
+        let match = null, best = 6.01;
+        for (const key of unmatched) {
+          const track = this.tracks.get(key), predicted = this.predict(track, turn);
+          const horizontal = dirs[track.facing][0] !== 0;
+          if (horizontal !== (dirs[ball.facing][0] !== 0)) continue;
+          if (horizontal ? track.position[1] !== ball.position[1] : track.position[0] !== ball.position[0]) continue;
+          const error = distance(predicted.pos, ball.position);
+          if (error < best) { best = error; match = key; }
+        }
+        const key = match ?? `remembered-ball:${this.serial++}`;
+        unmatched.delete(key);
+        this.tracks.set(key, {...ball, position:ball.position.slice(), turn, visible:true, orbit:null});
+        this.floor.add(String(ball.position));
+      }
+      const visibleFloor = new Set((frame.cells || []).map(String));
+      for (const key of unmatched) {
+        const track = this.tracks.get(key), p = this.predict(track, turn).pos;
+        if (visibleFloor.has(String(p))) this.tracks.delete(key);
+      }
+    }
+    poses(turn = this.turn) {
+      return [...this.tracks.entries()].map(([key, track]) => ({...track, key,
+        inferred:!track.visible, pose:this.predict(track, turn)}));
+    }
+  }
+
   class LiveMotion {
     constructor() { this.reset(); }
-    reset() { this.tracks = new Map(); this.frame = null; this.started = 0; this.duration = 1333; }
+    reset() { this.tracks = new Map(); this.frame = null; this.started = 0; this.duration = 1333; this.tickMs = 1333; this.balls = new BallMemory(); }
+    ballsAt(now) {
+      return this.balls.poses((Number(this.frame?.turnNo) || 0) + Math.max(0, now-this.started)/this.tickMs);
+    }
     pose(key, now) {
       const t = this.tracks.get(key);
       if (!t) return null;
@@ -39,6 +111,9 @@
       const oldPoses = new Map([...oldTracks.keys()].map(k => [k, this.pose(k, now)]));
       const gap = previous ? frame.turnNo-previous.turnNo : 0;
       const inferred = gap > 0 ? (now-this.started)/gap : 1333;
+      if (!previous || gap < 0) this.tickMs = 1333;
+      else if (gap > 0 && inferred >= 900 && inferred <= 5000) this.tickMs = this.tickMs*0.75 + inferred*0.25;
+      this.balls.set(frame, !previous);
       const remaining = Number(frame.nextTurnIn)*1000;
       this.duration = Math.max(100, Math.min(5000, remaining > 0 ? remaining : inferred));
       const walls = new Set([...(frame.explored_walls || []), ...(frame.walls || [])].map(String));
@@ -77,6 +152,12 @@
             dash = (frame.enemy || []).some(e => same(e.position, end));
           }
           if (same(path[0], m.position)) path.shift();
+          // Legacy bot_paths can contain a 20-cell plan, rather than one action.
+          if (!command) {
+            const budget = Math.max(0, Number(m.speed) || 5);
+            if (path.length > budget) dash = false;
+            path = path.slice(0, budget);
+          }
           if (dash) path.pop();
         }
         add(`mouse:${m.id}`, m, path, dash);
@@ -112,6 +193,6 @@
       this.tracks = tracks; this.frame = frame; this.started = now;
     }
   }
-  root.DatsEscapeMotion = {LiveMotion, sample};
+  root.DatsEscapeMotion = {LiveMotion, BallMemory, sample};
   if (typeof module !== "undefined") module.exports = root.DatsEscapeMotion;
 })(globalThis);

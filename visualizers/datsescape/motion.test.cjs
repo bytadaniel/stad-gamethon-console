@@ -2,10 +2,90 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const {LiveMotion} = require('./motion.js');
+const {LiveMotion, BallMemory} = require('./motion.js');
 const mouse = (position = [0,0]) => ({id:'m', position, facing:'up', speed:5});
 const frame = extra => ({roundId:'r', turnNo:1, nextTurnIn:1,
   mice:[mouse()], bot_paths:{m:[[0,0],[1,0],[1,1]]}, ...extra});
+
+const rail = () => ({roundId:'r', turnNo:1,
+  cells:Array.from({length:11}, (_,x)=>[x,0]), walls:[[-1,0],[11,0]],
+  traps:[{type:'ball',position:[2,0],facing:'right'}]});
+
+test('remembered balls keep moving and bouncing in fog for multiple ticks', () => {
+  const memory = new BallMemory();
+  memory.set(rail());
+  memory.set({roundId:'r',turnNo:2,cells:[],traps:[]});
+  assert.equal(memory.poses().length,1);
+  assert.equal(memory.poses()[0].inferred,true);
+  assert.deepEqual(memory.poses()[0].pose.pos,[8,0]);
+  assert.deepEqual(memory.poses(3)[0].pose.pos,[6,0]);
+  assert.deepEqual(memory.poses(4)[0].pose.pos,[0,0]);
+  assert.deepEqual(memory.poses(4.5)[0].pose.pos,[3,0]);
+});
+
+test('ball reappearance resynchronizes without creating duplicates or using array order', () => {
+  const memory = new BallMemory();
+  memory.set({...rail(),traps:[...rail().traps,{type:'ball',position:[2,2],facing:'right'}],
+    cells:[...rail().cells,...rail().cells.map(([x])=>[x,2])],walls:[...rail().walls,[-1,2],[11,2]]});
+  const keys=memory.poses().map(b=>b.key);
+  memory.set({roundId:'r',turnNo:2,cells:[],traps:[
+    {type:'ball',position:[8,2],facing:'right'},
+    {type:'ball',position:[8,0],facing:'right'}]});
+  assert.equal(memory.poses().length,2);
+  assert.deepEqual(memory.poses().map(b=>b.key),keys);
+  assert(memory.poses().every(b=>!b.inferred));
+});
+
+test('unknown floor stops prediction; newly learned geometry resumes it', () => {
+  const memory = new BallMemory();
+  memory.set({...rail(),cells:[[2,0],[3,0]],walls:[]});
+  assert.deepEqual(memory.poses(100)[0].pose.pos,[3,0]);
+  memory.set({roundId:'r',turnNo:2,cells:[],explored_cells:rail().cells,explored_walls:rail().walls,traps:[]});
+  assert.deepEqual(memory.poses()[0].pose.pos,[8,0]);
+});
+
+test('visible empty prediction, round replacement, and backward seek clear old balls', () => {
+  const memory = new BallMemory();
+  memory.set(rail());
+  memory.set({roundId:'r',turnNo:2,cells:[[8,0]],traps:[]});
+  assert.equal(memory.poses().length,0);
+  memory.set(rail());
+  memory.set({roundId:'new',turnNo:2,traps:[]});
+  assert.equal(memory.poses().length,0);
+  memory.set({...rail(),turnNo:10});
+  memory.set({roundId:'r',turnNo:9,traps:[]});
+  assert.equal(memory.poses().length,0);
+});
+
+test('LIVE balls animate past a single tick while mice hold at command endpoint', () => {
+  const motion = new LiveMotion();
+  const f={...frame(),...rail()};
+  const original=JSON.stringify(f);
+  motion.set(f,0);
+  assert.deepEqual(motion.ballsAt(1333*2)[0].pose.pos,[6,0]);
+  assert.deepEqual(motion.pose('mouse:m',1333*2).pos,[1,1]);
+  assert.equal(JSON.stringify(f),original);
+});
+
+test('legacy long plans advance only one speed budget and do not snap back next tick', () => {
+  const m = new LiveMotion();
+  const path = Array.from({length:20}, (_, i) => [i+1, 0]);
+  m.set(frame({bot_paths:{m:path}}), 0);
+  assert.deepEqual(m.pose('mouse:m', 1000).pos, [5,0]);
+  m.set(frame({turnNo:2, mice:[mouse([5,0])], bot_paths:{}}), 1000);
+  assert.deepEqual(m.pose('mouse:m', 1000).pos, [5,0]);
+  m.set(frame({bot_paths:{m:[[0,0], ...path]}}), 0, true);
+  assert.deepEqual(m.pose('mouse:m', 1000).pos, [5,0]);
+});
+
+test('exact action overrides longer preview, including seven steps with boots', () => {
+  const m = new LiveMotion();
+  const path = Array.from({length:20}, (_, i) => [i+1, 0]);
+  m.set(frame({bot_paths:{m:path}, bot_command:{mice:[{id:'m',path:path.slice(0,2)}]}}), 0);
+  assert.deepEqual(m.pose('mouse:m', 1000).pos, [2,0]);
+  m.set(frame({mice:[{...mouse(),speed:7}], bot_paths:{m:path}}), 0, true);
+  assert.deepEqual(m.pose('mouse:m', 1000).pos, [7,0]);
+});
 
 test('latest path advances around corners at constant speed and holds after one tick', () => {
   const m = new LiveMotion(), f = frame();
@@ -79,21 +159,53 @@ test('canvas integration: duplicate polling keeps progress, timeline freezes, st
   const element = () => ({style:{}, classList:{add:noop, remove:noop}, addEventListener:noop,
     getContext:()=>ctx, parentElement:{getBoundingClientRect:()=>({width:800,height:600})}});
   let now = 0, reply = {files:[]};
-  const sandbox = {DatsEscapeMotion:{LiveMotion}, console, devicePixelRatio:1,
+  const sandbox = {DatsEscapeMotion:{LiveMotion, BallMemory}, console, devicePixelRatio:1,
     document:{getElementById:id => {if (!elements.has(id)) elements.set(id,element()); return elements.get(id);}},
     window:{addEventListener:noop}, performance:{now:()=>now}, setInterval:noop, clearInterval:noop,
     requestAnimationFrame:noop, fetch: async () => ({ok:true, json:async()=>reply})};
   vm.createContext(sandbox);
   const html = fs.readFileSync(`${__dirname}/visualizer.html`, 'utf8');
   vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], sandbox);
+  for (const [input, expected] of [
+    [{size:[823,823]}, [411,411]],
+    [{size:[900,900]}, [450,450]],
+    [{size:[823,823], evacuationCells:[[409,409]]}, [411,411]],
+    [{size:[800,600]}, [400,300]],
+    [{mapSize:[121,121]}, [60,60]],
+    [{evacuationCells:[[8,10],[10,10]]}, [9,10]],
+  ]) {
+    const result = vm.runInContext(`inferExitCenter(${JSON.stringify(input)})`, sandbox);
+    assert.deepEqual(Array.from(result), expected);
+  }
   await new Promise(resolve => setImmediate(resolve));
   vm.runInContext('selectedFile="test"', sandbox);
   reply = {total_frames:1,index:0,frame:frame({
     cells:Array.from({length:21},(_,i)=>[i%7,Math.floor(i/7)]),
     enemy:[{id:'e', position:[0,2], facing:'right', walked:[[0,2],[1,2]], hp:100}],
-    traps:[{position:[0,1], facing:'right', type:'ball'}]
+    traps:[{position:[0,1], facing:'right', type:'ball'}],
+    bot_squad:{phase:'search',destination:[411,411],anchor:[0,0],goal:[3,0],reason:'branches_assigned'},
+    bot_objectives:{m:{role:'scout',target:[3,0],action:'assigned',local:{type:'heal',target:[0,0],resume_target:[3,0]}}},
+    bot_strategy:{goal:[3,0],leader:'m',remaining_estimate:10,recovery_target:[6,0],trunk:[[0,0],[3,0]],continuation:[[3,0],[411,0],[411,411]],
+      hypotheses:{m:{center:[[0,0],[411,0],[411,411]],join:[[0,0],[3,0]]}}},
+    remembered_loot:[{kind:'coins',position:[10,2],visible:false,last_seen_turn:0}],
+    passage_topology:{components:2,counts:{known:1,dead_end:1,unexplored:1},edges:[{kind:'unexplored',points:[[0,0],[1,0]]},{kind:'dead_end',points:[[5,2]]}]}
   })};
   await vm.runInContext('fetchFrame(-1, false)', sandbox);
+  assert.match(elements.get('squadStrategy').textContent,/Разведка ветвей/);
+  assert.match(elements.get('miceList').innerHTML,/Разведчик/);
+  assert.match(elements.get('miceList').innerHTML,/Локально: Лечится/);
+  assert.match(elements.get('squadStrategy').textContent,/Главная ветка/);
+  assert.match(elements.get('squadStrategy').textContent,/1 изученных/);
+  assert.match(elements.get('squadStrategy').textContent,/Отдельные участки карты: 2/);
+  assert.match(elements.get('squadStrategy').textContent,/Выход из цикла: проверяем \[6, 0\]/);
+  let copied, stopped=false;
+  sandbox.navigator={clipboard:{writeText:async text=>{copied=JSON.parse(text);}}};
+  await sandbox.copyMouse(0,false,{}, {stopPropagation(){stopped=true;}});
+  assert(stopped);
+  assert.deepEqual(copied.objective.target,[3,0]);
+  assert.equal(copied.squad.phase,'search');
+  assert.deepEqual(copied.branch.personal.join,[[0,0],[3,0]]);
+  assert.equal(copied.objective.local.type,'heal');
   now = 250;
   vm.runInContext('renderFrame()', sandbox);
   assert.equal(vm.runInContext('lastRenderedMice[0].x', sandbox), 0.5);

@@ -114,6 +114,65 @@ def append_jsonl(output_path: Path, state: dict[str, Any]) -> None:
         f.flush()
 
 
+def memory_snapshot_path(log_dir: Path, round_id: str) -> Path:
+    return log_dir / f"{_safe_filename(round_id) or 'round'}.memory.json"
+
+
+def save_memory_snapshot(snap_path: Path, memory: MapMemory, round_id: str) -> None:
+    if not round_id:
+        return
+    try:
+        snap_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = snap_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(memory.to_snapshot(round_id), separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp_path, snap_path)
+    except OSError:
+        pass
+
+
+def load_memory_snapshot(snap_path: Path, memory: MapMemory, round_id: str) -> int:
+    try:
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    if not isinstance(data, dict) or str(data.get("round_id", "")) != round_id:
+        return 0
+    return memory.turn if memory.load_snapshot(data) else 0
+
+
+def hydrate_map_memory(memory: MapMemory, log_path: Path, round_id: str, min_turn: int = 0) -> int:
+    """Replay observations without requiring cp_1-specific memory methods."""
+    restored = 0
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                try:
+                    frame = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(frame, dict) or str(frame.get("roundId", "")) != round_id:
+                    continue
+                if int(frame.get("turnNo") or 0) < min_turn:
+                    continue
+                memory.update(frame)
+                if frame.get("bot_command_accepted") is not False:
+                    command = frame.get("bot_command")
+                    if not isinstance(command, dict):
+                        # Old recordings only kept the longer preview route.
+                        actions = []
+                        for mouse in frame.get("mice", []):
+                            path = list((frame.get("bot_paths") or {}).get(str(mouse["id"]), []))
+                            if path and path[0] == mouse.get("position"):
+                                path.pop(0)
+                            actions.append({"id": mouse["id"], "path": path[:int(mouse.get("speed") or 5)]})
+                        command = {"mice": actions}
+                    memory.remember_command(command, int(frame.get("turnNo") or 0))
+                restored += 1
+    except OSError:
+        pass
+    return restored
+
+
 def resolve_token(args: argparse.Namespace) -> str:
     if args.token:
         return args.token.strip()
@@ -165,6 +224,7 @@ def run_bot(args: argparse.Namespace) -> None:
     limiter = RateLimiter(args.max_rps)
     memory = MapMemory()
     out_path = Path(args.output)
+    snap_path: Path | None = None
     last_acted_turn: int | None = None
     last_round_id: str = ""
 
@@ -182,17 +242,19 @@ def run_bot(args: argparse.Namespace) -> None:
             next_turn_in = float(arena.get("nextTurnIn") or 0.5)
 
             if round_id and round_id != last_round_id:
+                memory = MapMemory()
                 last_round_id = round_id
                 last_acted_turn = None
                 round_name = resolve_active_round_name(client, limiter)
                 safe_name = _safe_filename(round_name or round_id)
                 if safe_name:
                     out_path = out_path.parent / f"{safe_name}.jsonl"
-                restored = 0
+                snap_path = memory_snapshot_path(out_path.parent, round_id)
+                restored = load_memory_snapshot(snap_path, memory, round_id)
                 if out_path.exists():
-                    restored = memory.hydrate_from_jsonl(out_path, round_id)
+                    restored += hydrate_map_memory(memory, out_path, round_id, min_turn=(memory.turn + 1 if restored else 0))
                 print(
-                    f"[DatsEscape Bot] Round={round_id} name={round_name or '-'} output={out_path} restored={restored}",
+                    f"[DatsEscape Bot] Round={round_id} name={round_name or '-'} output={out_path} snap={snap_path.name} restored={restored}",
                     flush=True,
                 )
 
@@ -213,11 +275,29 @@ def run_bot(args: argparse.Namespace) -> None:
             else:
                 errs = []
 
+            if errs:
+                memory.last_sent_paths.clear()
+                memory.last_command_turn = None
+
             state_for_log = dict(arena)
             state_for_log["bot_paths"] = bot_paths
-            state_for_log["bot_roles"] = dict(memory.mouse_roles)
-            state_for_log["bot_generation"] = memory.generation
+            state_for_log["bot_command"] = cmd_payload
+            state_for_log["bot_command_accepted"] = not bool(errs)
+            state_for_log["bot_command_errors"] = errs
+            if memory.squad_state or memory.branch_plan:
+                public_plan = memory.branch_plan or memory.squad_state
+                state_for_log['bot_squad'] = {k:public_plan.get(k) for k in
+                                             ('phase','goal','anchor','reason','members','destination','mission')}
+                state_for_log['bot_objectives'] = memory.squad_objectives
+                if memory.branch_plan:
+                    state_for_log['bot_strategy'] = memory.branch_plan
+            if hasattr(memory, "mouse_roles"):
+                state_for_log["bot_roles"] = dict(memory.mouse_roles)
+            if hasattr(memory, "generation"):
+                state_for_log["bot_generation"] = memory.generation
             append_jsonl(out_path, state_for_log)
+            if snap_path is not None:
+                save_memory_snapshot(snap_path, memory, round_id)
             if isinstance(turn_no, int):
                 last_acted_turn = turn_no
 

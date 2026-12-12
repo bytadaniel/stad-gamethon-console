@@ -22,6 +22,7 @@
     .main { flex:1; display:grid; grid-template-columns:1fr 350px; min-height:0; }
     .canvas-wrap { position:relative; background:#070a0e; overflow:hidden; }
     canvas { width:100%; height:100%; display:block; cursor:grab; }
+    .cell-tooltip { position:absolute; z-index:2; pointer-events:none; padding:5px 8px; border:1px solid #64748b; border-radius:5px; background:rgba(7,10,14,0.94); color:#f1f5f9; font:12px monospace; white-space:nowrap; }
     .hud-hint { position:absolute; left:12px; bottom:10px; font-size:11px; color:var(--muted); background:rgba(14,19,25,0.8); border:1px solid var(--border); border-radius:5px; padding:4px 8px; pointer-events:none; }
     .legend { position:absolute; right:12px; top:12px; background:rgba(14,19,25,0.88); border:1px solid var(--border); border-radius:7px; padding:8px 10px; font-size:11px; color:#cbd5e1; pointer-events:none; display:grid; grid-template-columns:auto auto; gap:4px 12px; backdrop-filter:blur(4px); }
     .leg-item { display:flex; align-items:center; gap:6px; }
@@ -38,6 +39,7 @@
     .mouse-card.following { border-color:#38bdf8; background:#0f172a; }
     .mouse-card.dead { opacity:0.75; border-color:rgba(239,68,68,0.45); }
     .mc-head { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+    .mc-copy { font-size:10px; padding:2px 5px; }
     .mc-id { display:flex; align-items:center; gap:6px; font-weight:700; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
     .dot { width:9px; height:9px; border-radius:50%; display:inline-block; flex-shrink:0; }
     .hp-track { height:5px; background:#1f2937; border-radius:3px; overflow:hidden; margin:5px 0; }
@@ -67,6 +69,12 @@
     <button class="toggle-btn on" id="btnPaths" onclick="toggleLayer('paths')">Paths</button>
     <button class="toggle-btn on" id="btnBalls" onclick="toggleLayer('balls')">Ball Vectors</button>
     <button class="toggle-btn on" id="btnSafe" onclick="toggleLayer('safe')">Safe Routes</button>
+    <button class="toggle-btn on" id="btnRadii" onclick="toggleLayer('radii')">Radii</button>
+    <button class="toggle-btn on" id="btnGoals" onclick="toggleLayer('goals')">Goals</button>
+    <button class="toggle-btn on" id="btnMemory" onclick="toggleLayer('memory')">Memory</button>
+    <button class="toggle-btn on" id="btnPassages" onclick="toggleLayer('passages')">Passages</button>
+    <button class="toggle-btn on" id="btnHot" onclick="toggleLayer('hot')">Hot branch</button>
+    <button class="toggle-btn on" id="btnHypotheses" onclick="toggleLayer('hypotheses')">Hypotheses</button>
     <button class="toggle-btn on" id="btnLegend" onclick="toggleLegend()">Legend</button>
     <span class="follow-pill" id="followPill">
       <span id="followLabel">Following</span>
@@ -85,9 +93,17 @@
   <div class="main">
     <div class="canvas-wrap">
       <canvas id="view2d"></canvas>
+      <div id="cellTooltip" class="cell-tooltip" hidden></div>
       <div class="legend" id="mapLegend">
-        <div class="leg-item"><span class="leg-sw" style="background:#182436; border:1px solid #334155"></span>Visible</div>
-        <div class="leg-item"><span class="leg-sw" style="background:#0c121c; border:1px solid #1e293b"></span>Fog</div>
+        <div class="leg-item"><span class="leg-sw" style="background:#38bdf8"></span>Ветвь для разведки</div>
+        <div class="leg-item"><span class="leg-sw" style="background:#fb7185"></span>Закрытый конец ветви</div>
+        <div class="leg-item"><span class="leg-sw" style="border:1px dashed #fff"></span>Назначение, не маршрут</div>
+        <div class="leg-item"><span class="leg-sw" style="background:#a78bfa;opacity:.5"></span>Предмет по памяти</div>
+        <div class="leg-item"><span class="leg-sw" style="background:#f97316"></span>Главная пройденная ветка</div>
+        <div class="leg-item"><span class="leg-sw" style="border:1px dashed #fbbf24"></span>Гипотеза до центра</div>
+        <div class="leg-item"><span class="leg-sw" style="border:1px solid #22d3ee;border-radius:50%"></span>Локальная цель</div>
+        <div class="leg-item"><span class="leg-sw" style="background:#80532f; border:1px solid #4c2e19"></span>Visible</div>
+        <div class="leg-item"><span class="leg-sw" style="background:#432e20; border:1px solid #2c1e16"></span>Fog</div>
         <div class="leg-item"><span class="leg-sw" style="background:rgba(16,185,129,0.35)"></span>Safe Route</div>
         <div class="leg-item"><span class="leg-sw" style="background:rgba(244,63,94,0.4)"></span>Ball Rail</div>
         <div class="leg-item"><span class="leg-sw" style="background:radial-gradient(circle at 35% 35%,#fef08a,#d97706); border-radius:50%"></span>Coin</div>
@@ -98,6 +114,8 @@
         <div class="leg-item"><span class="leg-sw" style="background:radial-gradient(circle,#cffafe,#06b6d4); border-radius:50%"></span>Teleport</div>
         <div class="leg-item"><span class="leg-sw" style="background:rgba(56,189,248,0.35); border:1px solid #38bdf8"></span>Exit 5×5</div>
         <div class="leg-item"><span class="leg-sw" style="background:linear-gradient(90deg,#ef4444,#4ade80); border-radius:50%"></span>Rat / Mouse</div>
+        <div class="leg-item"><span class="leg-sw" style="border:1px dashed #fb923c; border-radius:50%"></span>Outer ≈ 0.955 R</div>
+        <div class="leg-item"><span class="leg-sw" style="border:1px dashed #c084fc; border-radius:50%"></span>Middle ≈ 0.485 R</div>
       </div>
       <div class="hud-hint">Drag to pan · Wheel to zoom · Click mouse to follow/unfollow</div>
     </div>
@@ -109,6 +127,7 @@
         <div class="stat-box"><div class="stat-label">Threats / Map</div><div class="stat-val" id="valThreats">0 / 0</div><div class="stat-sub" id="valVisibleLoot">coins:0 cheese:0</div></div>
       </div>
       <div class="sec-title"><span>Squad (click to track)</span><span id="squadCount">—</span></div>
+      <div class="stat-box" style="margin-bottom:8px;white-space:pre-line" id="squadStrategy">Нет записанного плана отряда</div>
       <div id="miceList"></div>
       <div class="sec-title"><span>Recent Trap Events</span></div>
       <div id="eventsList" class="stat-box" style="padding:4px 6px; max-height:160px; overflow-y:auto;"></div>
@@ -126,15 +145,46 @@ let playing = false, playTimer = null;
 let cam = { cx: 0, cy: 0, zoom: 18 };
 let drag = null, dragMoved = false;
 let followMouseId = null;
-let layers = { trails: true, paths: true, balls: true, safe: true };
+let layers = { trails: true, paths: true, balls: true, safe: true, radii: true, goals:true, memory:true, passages:true, hot:true, hypotheses:true };
 let mouseColorMap = new Map();
 let lastRenderedMice = [];
 const liveMotion = new DatsEscapeMotion.LiveMotion();
+const timelineBalls = new DatsEscapeMotion.BallMemory();
 let frameRequestSeq = 0;
 let frameRequestsPending = 0;
 
 const canvas = document.getElementById("view2d");
 const ctx = canvas.getContext("2d");
+const cellTooltip = document.getElementById("cellTooltip");
+let hoverPointer = null;
+
+function cellAtClientPoint(clientX, clientY) {
+  if (!curFrame) return null;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0 || clientX < rect.left || clientX >= rect.right || clientY < rect.top || clientY >= rect.bottom) return null;
+  const wx = cam.cx + ((clientX - rect.left) * canvas.width / rect.width - canvas.width / 2) / cam.zoom;
+  const wy = cam.cy + ((clientY - rect.top) * canvas.height / rect.height - canvas.height / 2) / cam.zoom;
+  const x = Math.floor(wx + 0.5), y = Math.floor(wy + 0.5);
+  const size = curFrame.size;
+  if (Array.isArray(size) && size.length >= 2 && (x < 0 || y < 0 || x >= size[0] || y >= size[1])) return null;
+  return {x, y};
+}
+
+function updateCellTooltip() {
+  const cell = hoverPointer && cellAtClientPoint(hoverPointer.x, hoverPointer.y);
+  if (!cell) { cellTooltip.hidden = true; return; }
+  const rect = canvas.getBoundingClientRect();
+  cellTooltip.textContent = `[${cell.x}, ${cell.y}]`;
+  const remembered = (curFrame.remembered_loot || []).filter(item => item.position?.[0]===cell.x && item.position?.[1]===cell.y);
+  if (remembered.length) cellTooltip.textContent += " · " + remembered.map(item => `${item.kind}${item.visible ? "" : ` (память, t=${item.last_seen_turn})`}`).join(", ");
+  cellTooltip.hidden = false;
+  cellTooltip.style.left = `${Math.max(0, Math.min(hoverPointer.x - rect.left + 14, rect.width - cellTooltip.offsetWidth - 8))}px`;
+  cellTooltip.style.top = `${Math.max(0, Math.min(hoverPointer.y - rect.top + 14, rect.height - cellTooltip.offsetHeight - 8))}px`;
+}
+
+canvas.addEventListener("mousemove", e => { hoverPointer = {x:e.clientX, y:e.clientY}; });
+canvas.addEventListener("mouseleave", () => { hoverPointer = null; cellTooltip.hidden = true; });
+window.addEventListener("blur", () => { hoverPointer = null; cellTooltip.hidden = true; });
 
 function getMouseColor(id) {
   if (!mouseColorMap.has(id)) mouseColorMap.set(id, PALETTE[mouseColorMap.size % PALETTE.length]);
@@ -143,7 +193,7 @@ function getMouseColor(id) {
 
 function toggleLayer(k) {
   layers[k] = !layers[k];
-  const map = { trails:"btnTrails", paths:"btnPaths", balls:"btnBalls", safe:"btnSafe" };
+  const map = { trails:"btnTrails", paths:"btnPaths", balls:"btnBalls", safe:"btnSafe", radii:"btnRadii", goals:"btnGoals", memory:"btnMemory", passages:"btnPassages", hot:"btnHot",hypotheses:"btnHypotheses" };
   document.getElementById(map[k]).className = "toggle-btn" + (layers[k] ? " on" : "");
 }
 
@@ -219,6 +269,7 @@ function resetCamera() {
 
 function setMode(m) {
   liveMotion.reset();
+  timelineBalls.reset();
   animDurMs = 0;
   mode = m; playing = false;
   if (playTimer) { clearInterval(playTimer); playTimer = null; }
@@ -249,6 +300,7 @@ function onScrub(val) {
 function onFileChange(p) {
   frameRequestSeq++;
   liveMotion.reset();
+  timelineBalls.reset();
   selectedFile = p; curIndex = 0; curFrame = null; prevFrame = null;
   mouseColorMap.clear(); setFollow(null);
   fetchFrame(mode === "live" ? -1 : 0, false);
@@ -288,6 +340,7 @@ async function fetchFrame(idx, animate = true) {
 
     prevFrame = curFrame;
     curFrame = d.frame;
+    timelineBalls.set(curFrame);
     animStartMs = performance.now();
     animDurMs = animate ? (playing ? 320 : 850) : 0;
     if (mode === "live" && curFrame && (!liveMotion.frame || changed)) {
@@ -305,6 +358,10 @@ async function fetchFrame(idx, animate = true) {
 
 function inferExitCenter(f) {
   if (!f) return [450, 450];
+  const ms = f.size || f.mapSize || f.arenaSize;
+  if (Array.isArray(ms) && ms.length >= 2 && ms[0] > 0 && ms[1] > 0) {
+    return [Math.floor(ms[0] / 2), Math.floor(ms[1] / 2)];
+  }
   const exList = f.evacuationCells || f.exitCells || f.exits;
   if (Array.isArray(exList) && exList.length) {
     let sx = 0, sy = 0, cnt = 0;
@@ -314,8 +371,6 @@ function inferExitCenter(f) {
     }
     if (cnt) return [Math.round(sx / cnt), Math.round(sy / cnt)];
   }
-  const ms = f.mapSize || f.arenaSize;
-  if (Array.isArray(ms) && ms.length >= 2) return [Math.floor(ms[0] / 2), Math.floor(ms[1] / 2)];
   const sample = (f.explored_cells && f.explored_cells.length) ? f.explored_cells : (f.cells || []);
   let hasNeg = false, hasLarge = false;
   for (const p of sample) {
@@ -325,11 +380,201 @@ function inferExitCenter(f) {
   return (!hasNeg && hasLarge) ? [450, 450] : [0, 0];
 }
 
+async function copyMouse(index, dead, button, event) {
+  event.stopPropagation();
+  const f = curFrame;
+  const mouse = (dead ? f?.dead_mice : f?.mice)?.[index];
+  if (!mouse) return;
+  const mid = String(mouse.id);
+  const payload = {
+    ...mouse, file: selectedFile, roundId: f.roundId, turnNo: f.turnNo,
+    dead, role: f.bot_roles?.[mid] ?? null,
+    command: f.bot_command?.mice?.find(a => String(a.id) === mid) ?? null,
+    commandAccepted: f.bot_command_accepted ?? null,
+    commandErrors: f.bot_command_errors ?? [],
+    plannedPath: f.bot_paths?.[mid] ?? [],
+    move: (f.moves || []).find(m => String(m.mouseId) === mid) ?? null,
+    hpEvents: f.hp_events?.[mid] ?? [],
+    objective: f.bot_objectives?.[mid] ?? null,
+    squad: f.bot_squad ?? null,
+    branch: f.bot_strategy ? {goal:f.bot_strategy.goal,leader:f.bot_strategy.leader,
+      continuation:f.bot_strategy.continuation,personal:f.bot_strategy.hypotheses?.[mid]} : null,
+  };
+  const text = JSON.stringify(payload, null, 2);
+  try {
+    let copied = false;
+    if (globalThis.navigator?.clipboard?.writeText) {
+      try { await navigator.clipboard.writeText(text); copied = true; } catch (_) { /* HTTP fallback below. */ }
+    }
+    if (!copied) {
+      const field = document.createElement("textarea");
+      field.value = text;
+      field.style.cssText = "position:fixed;left:-9999px;top:0";
+      document.body.appendChild(field);
+      const focused = document.activeElement;
+      try { field.select(); copied = document.execCommand("copy"); }
+      finally { field.remove(); focused?.focus({preventScroll:true}); }
+      if (!copied) throw new Error("Clipboard unavailable");
+    }
+    button.textContent = "Скопировано";
+  } catch (_) {
+    button.textContent = "Не скопировано";
+  }
+}
+
+function objectiveLabel(key) {
+  return ({scout:"Разведчик",advance:"К проходу",regroup:"К сбору",hold:"Ждёт отряд",support:"Поддержка",connect:"Ищет связь",rejoin:"Возвращается по известному пути",evacuate:"К выходу",
+    hot_leader:"Продвигает главную ветку",alternative:"Проверяет альтернативу",join_hot:"Соединяется с главной веткой",protected:"За разведчиком",
+    assigned:"Назначено",follow_assignment:"Идёт",avoid_danger:"Уходит от опасности",leave_spawn:"Выходит со спавна",look:"Осматривается",
+    wait_for_squad:"Ожидает и осматривается",wait_for_scout:"Ждёт проверки пути",wait_for_ball:"Ждёт прохода шара",path_blocked:"Путь заблокирован",heal:"Лечится",urgent_loot:"За ресурсом",combat:"Бой",
+    loot:"Лут",attack:"Атака",turn_for_attack:"Готовит атаку",dodge_ball:"Уклонение от шара",dodge_enemy:"Уклонение от соперника",detour_ball:"Обход шара",wait_ball:"Пропускает шар",approach_ball:"Перед пересечением шара",yield_to_ally:"Уступает союзнику",leave_trap:"Уходит с ловушки"})[key] || "Назначение";
+}
+
+function squadReasonLabel(key) {
+  return ({new_squad:"Новый отряд",deeper_passage_confirmed:"Подтверждён проход в глубину",squad_arrived:"Отряд дошёл до общего пункта",
+    branches_assigned:"Разведчики распределены по ветвям",looking_for_passage:"Ищем следующий проход",exit_observed:"Выход обнаружен",
+    exit_route_known:"Известен путь к центру",passage_blocked:"Проход заблокирован",no_group_progress:"Нет продвижения — ищем другой проход",
+    branch_exhausted:"Ветка закончилась — распределяем поиск",next_search_sector:"Вместе идём к следующему участку поиска",
+    hot_branch:"Продвигаем главную ветку",backtracking_to_junction:"Возвращаемся к развилке",exploration_recovery:"Нет прогресса — проверяем новую ветвь",inspect_unresolved_branch:"Проверяем границу тумана"})[key] || "Выполняем общий план";
+}
+
+function drawBranchStrategy(frame,sx,sy,z) {
+  const strategy=frame.bot_strategy;
+  if (!strategy) return;
+  ctx.save();ctx.lineJoin="round";ctx.lineCap="round";
+  const line=(points,color,width,dash,alpha) => {
+    if (!points?.length) return;
+    ctx.strokeStyle=color;ctx.lineWidth=width;ctx.setLineDash(dash);ctx.globalAlpha=alpha;
+    ctx.beginPath();ctx.moveTo(sx(points[0][0]),sy(points[0][1]));
+    for (const p of points.slice(1)) ctx.lineTo(sx(p[0]),sy(p[1]));
+    ctx.stroke();
+  };
+  if (layers.hypotheses) {
+    for (const [mid,plan] of Object.entries(strategy.hypotheses || {})) {
+      if (followMouseId && mid!==followMouseId) continue;
+      const color=getMouseColor(mid),alpha=followMouseId ? 0.75 : 0.18;
+      line(plan.center,color,1,[1,5],alpha);
+      line(plan.join,color,followMouseId ? 2 : 1,[5,6],alpha);
+    }
+  }
+  if (layers.hot) {
+    line(strategy.trunk,"#f97316",Math.max(3,z*0.22),[],0.9);
+    line(strategy.continuation,"#fbbf24",2,[9,5],0.85);
+    const p=strategy.goal;
+    if (p) {
+      const x=sx(p[0]),y=sy(p[1]);
+      ctx.globalAlpha=1;ctx.setLineDash([]);ctx.strokeStyle="#fb923c";ctx.fillStyle="#431407";ctx.lineWidth=2;
+      ctx.beginPath();ctx.arc(x,y,Math.max(6,z*0.55),0,Math.PI*2);ctx.fill();ctx.stroke();
+      ctx.fillStyle="#fed7aa";ctx.font="bold 11px sans-serif";ctx.textAlign="left";
+      ctx.fillText("Главная ветка",x+8,y+14);
+    }
+  }
+  ctx.restore();
+}
+
+function drawPassages(frame, sx, sy, z) {
+  if (!layers.passages) return;
+  ctx.save();
+  ctx.lineWidth = Math.max(1,z*0.1);
+  ctx.lineCap = "round"; ctx.lineJoin = "round";
+  for (const edge of frame.passage_topology?.edges || []) {
+    const points = edge.points;
+    if (!points?.length) continue;
+    ctx.strokeStyle = ({unexplored:"#38bdf8",dead_end:"#fb7185",known:"#94a3b8"})[edge.kind] || "#94a3b8";
+    ctx.globalAlpha = edge.kind === "known" ? 0.5 : 0.85;
+    if (points.length===1) {
+      ctx.fillStyle=ctx.strokeStyle;ctx.beginPath();
+      ctx.arc(sx(points[0][0]),sy(points[0][1]),Math.max(1.5,z*0.15),0,Math.PI*2);ctx.fill();
+      continue;
+    }
+    ctx.beginPath(); ctx.moveTo(sx(points[0][0]),sy(points[0][1]));
+    for (const p of points.slice(1)) ctx.lineTo(sx(p[0]),sy(p[1]));
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawRememberedLoot(frame,sx,sy,z) {
+  if (!layers.memory) return;
+  ctx.save(); ctx.globalAlpha = 0.5;
+  for (const item of frame.remembered_loot || []) {
+    if (item.visible || !item.position) continue;
+    const [x,y] = item.position, px = sx(x), py = sy(y);
+    if (item.kind === "coins") drawGoldCoin(px,py,z);
+    else if (item.kind === "cheese") drawCheeseWedge(px,py,z);
+    else if (item.kind === "bags") drawLootBag(px,py,z,!!item.details?.coins);
+    else {
+      const aliases = {boot:"boots",cap:"caps",armor:"armors",belt:"belts"};
+      let kind = item.details?.type || item.kind;
+      kind = aliases[kind] || kind;
+      if (["boots","caps","armors","belts"].includes(kind)) drawEquipmentIcon(px,py,z,kind);
+      else drawLootBag(px,py,z,false);
+    }
+    if (z >= 12) {
+      ctx.fillStyle = "#ddd6fe"; ctx.font = `${Math.max(9,z*0.5)}px monospace`;
+      ctx.fillText("?",px+z*0.25,py-z*0.25);
+    }
+  }
+  ctx.restore();
+}
+
+function drawSquadGoals(frame,mice,sx,sy,z) {
+  if (!layers.goals) return;
+  const targets = new Map();
+  ctx.save();
+  for (const m of mice) {
+    const objective = frame.bot_objectives?.[m.id], target = objective?.target;
+    if (!Array.isArray(target) || target.length<2) continue;
+    const color = getMouseColor(m.id);
+    ctx.strokeStyle = color; ctx.globalAlpha = m.id === followMouseId ? 0.95 : 0.5;
+    ctx.lineWidth = m.id === followMouseId ? 2 : 1;
+    ctx.setLineDash([3,7]); ctx.beginPath(); ctx.moveTo(sx(m.x),sy(m.y));
+    ctx.lineTo(sx(target[0]),sy(target[1])); ctx.stroke();
+    const key = String(target);
+    if (!targets.has(key)) targets.set(key,{target,ids:[],role:objective.role});
+    targets.get(key).ids.push(m.id);
+    const local=objective.local;
+    if (Array.isArray(local?.target)) {
+      const p=local.target,x=sx(p[0]),y=sy(p[1]),r=Math.max(3,z*0.3);
+      ctx.setLineDash([]);ctx.globalAlpha=0.9;ctx.strokeStyle="#22d3ee";ctx.lineWidth=2;
+      ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.stroke();
+      if (z>=8) {ctx.fillStyle="#a5f3fc";ctx.font="10px sans-serif";ctx.fillText(objectiveLabel(local.type),x+r+2,y+r+10);}
+    }
+  }
+  ctx.globalAlpha = 1; ctx.setLineDash([]);
+  for (const {target,ids,role} of targets.values()) {
+    const x=sx(target[0]),y=sy(target[1]),r=Math.max(4,z*0.45);
+    ctx.strokeStyle = ids.length>1 ? "#f8fafc" : getMouseColor(ids[0]);
+    ctx.fillStyle = "rgba(15,23,42,0.8)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x,y-r); ctx.lineTo(x+r,y); ctx.lineTo(x,y+r); ctx.lineTo(x-r,y); ctx.closePath();ctx.fill();ctx.stroke();
+    if (z>=5) {
+      const label = ids.length>1 ? `${objectiveLabel(role)} · ${ids.length}` : `${ids[0].slice(0,4)} · ${objectiveLabel(role)}`;
+      ctx.font = "11px sans-serif"; ctx.fillStyle = ctx.strokeStyle; ctx.textAlign = "left";
+      ctx.fillText(label,x+r+3,y-r-3);
+    }
+  }
+  const goal = frame.bot_squad?.goal;
+  if (Array.isArray(goal)) {
+    const x=sx(goal[0]),y=sy(goal[1]),r=Math.max(7,z*0.7);
+    ctx.strokeStyle="#fff";ctx.lineWidth=2;ctx.strokeRect(x-r,y-r,2*r,2*r);
+  }
+  ctx.restore();
+}
+
 function renderTelemetry() {
   const f = curFrame; if (!f) return;
   const mice = f.mice || [];
   const dead = f.dead_mice || [];
   const exitCenter = inferExitCenter(f);
+  const phases = {advance:"Идём вместе",regroup:"Собираемся",search:"Разведка ветвей",evacuate:"Эвакуация"};
+  const squad = f.bot_squad;
+  const strategy = f.bot_strategy;
+  const topology = f.passage_topology?.counts;
+  document.getElementById("squadStrategy").textContent = (squad
+    ? `${phases[squad.phase] || squad.phase}\nЦель: эвакуация [${(squad.destination || exitCenter).join(", ")}]\nОбщий пункт: [${(squad.goal || squad.anchor || []).join(", ")}]\n${squadReasonLabel(squad.reason)}`
+    : "Нет записанного плана отряда") + (topology ? `\nВетви: ${topology.unexplored} для разведки · ${topology.known} изученных · ${topology.dead_end} тупиковых\nОтдельные участки карты: ${f.passage_topology.components ?? "?"}` : "");
+  if (strategy) document.getElementById("squadStrategy").textContent += `\nГлавная ветка: [${(strategy.goal || []).join(", ")}] · лидер ${(strategy.leader || "").slice(0,4)}\nОценка пути до выхода: ≈${strategy.remaining_estimate ?? "?"}\nПунктир — гипотеза; выбери мышь для её маршрутов`;
+  if (strategy?.recovery_target) document.getElementById("squadStrategy").textContent += `\nВыход из цикла: проверяем [${strategy.recovery_target.join(", ")}]`;
 
   document.getElementById("valTurn").textContent = f.turnNo ?? "—";
   document.getElementById("valNext").textContent = f.nextTurnIn !== undefined ? `next: ${Number(f.nextTurnIn).toFixed(2)}s` : "replay";
@@ -351,7 +596,7 @@ function renderTelemetry() {
   document.getElementById("valVisibleLoot").textContent = `c:${(f.coins||[]).length} ch:${(f.cheese||[]).length} eq:${eqCount}`;
   document.getElementById("squadCount").textContent = `${mice.length} alive · ${dead.length} dead`;
 
-  const aliveHtml = mice.map(m => {
+  const aliveHtml = mice.map((m, index) => {
     const mid = String(m.id);
     const col = getMouseColor(mid);
     const hp = Number(m.hp ?? 100);
@@ -373,10 +618,14 @@ function renderTelemetry() {
       : "";
     const roleName = (f.bot_roles && f.bot_roles[mid]) || "";
     const roleBadge = roleName ? `<span class="badge" style="border-color:#38bdf8; color:#bae6fd">${roleName}</span>` : "";
+    const objective = f.bot_objectives?.[mid];
+    const task = objective ? `<div class="sub" style="margin-top:5px;color:${col}">${objectiveLabel(objective.role)} → [${(objective.target || []).join(", ")}] · ${objectiveLabel(objective.action)}</div>` : "";
+    const localTask = objective?.local ? `<div class="sub" style="color:#a5f3fc">Локально: ${objectiveLabel(objective.local.type)}${objective.local.target ? ` → [${objective.local.target.join(", ")}]` : ""}</div>` : "";
     return `<div class="mouse-card${isFollow ? " following" : ""}" onclick="setFollow('${mid}')">
       <div class="mc-head">
         <span class="mc-id"><span class="dot" style="background:${col}"></span>${mid.slice(0,8)}</span>
         <span class="sub">${isFollow ? "TRACKING" : `d=${dist}`}</span>
+        <button class="mc-copy" title="Скопировать ID, координаты и метаданные кадра" onclick="copyMouse(${index}, false, this, event)">Копировать</button>
       </div>
       <div class="hp-track"><div class="hp-fill" style="width:${Math.max(0,Math.min(100,hp))}%; background:${hpColor}"></div></div>
       <div class="mc-meta"><span>HP:${hp} Spd:${m.speed ?? 5} ${m.facing || ""}</span><span>[${pos.join(",")}]</span></div>
@@ -388,16 +637,19 @@ function renderTelemetry() {
         ${eqBadges}
       </div>
       ${dmgHtml}
+      ${task}
+      ${localTask}
     </div>`;
   }).join("");
 
-  const deadHtml = dead.map(dm => {
+  const deadHtml = dead.map((dm, index) => {
     const mid = String(dm.id);
     const pos = dm.position || [0,0];
     return `<div class="mouse-card dead" onclick="focusPoint(${pos[0]}, ${pos[1]})">
       <div class="mc-head">
         <span class="mc-id" style="color:#fca5a5"><span class="dot" style="background:#ef4444"></span>${mid.slice(0,8)} ✕</span>
         <span class="badge badge-dead">DEAD t=${dm.death_turn}</span>
+        <button class="mc-copy" title="Скопировать ID, координаты и метаданные кадра" onclick="copyMouse(${index}, true, this, event)">Копировать</button>
       </div>
       <div class="mc-meta"><span>Cause: <b style="color:#fca5a5">${dm.death_reason || "unknown"}</b> (hp=${dm.last_hp ?? "?"})</span><span>[${pos.join(",")}]</span></div>
     </div>`;
@@ -807,10 +1059,32 @@ function drawSpikedBall(cx, cy, z, nowMs) {
   ctx.restore();
 }
 
+function drawArenaRadii(frame, sx, sy, zoom) {
+  if (!layers.radii) return;
+  const size = frame.size || frame.mapSize || frame.arenaSize;
+  if (!Array.isArray(size) || size.length < 2 ||
+      !size.slice(0, 2).every(n => Number.isFinite(n) && n > 0)) return;
+  const cx = sx(Math.floor(size[0] / 2)), cy = sy(Math.floor(size[1] / 2));
+  const radius = Math.min(size[0], size[1]) / 2;
+  // FE-015 / FE-016: approximate highway centerlines, not revealed map cells.
+  ctx.save();
+  ctx.lineWidth = 2 * devicePixelRatio;
+  ctx.setLineDash([8 * devicePixelRatio, 6 * devicePixelRatio]);
+  ctx.shadowColor = "#070a0e";
+  ctx.shadowBlur = 3 * devicePixelRatio;
+  for (const [ratio, color] of [[0.955, "#fb923c"], [0.485, "#c084fc"]]) {
+    ctx.strokeStyle = color;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius * ratio * zoom, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function renderFrame() {
   const w = canvas.width, h = canvas.height;
   ctx.clearRect(0, 0, w, h);
-  if (!curFrame) { requestAnimationFrame(renderFrame); return; }
+  if (!curFrame) { cellTooltip.hidden = true; requestAnimationFrame(renderFrame); return; }
 
   const nowMs = performance.now();
   const rawAlpha = animDurMs > 0 ? Math.min(1, Math.max(0, (nowMs - animStartMs) / animDurMs)) : 1;
@@ -844,27 +1118,42 @@ function renderFrame() {
     }
   }
 
+  updateCellTooltip();
   const z = cam.zoom;
   const sx = x => w / 2 + (x - cam.cx) * z;
   const sy = y => h / 2 + (y - cam.cy) * z;
 
-  // 1. Разведанная область в тумане войны (ландшафт из прошлых ходов)
-  ctx.fillStyle = "#0c121c";
-  for (const c of curFrame.explored_cells || []) ctx.fillRect(sx(c[0]) - z/2, sy(c[1]) - z/2, z - 0.4, z - 0.4);
-  ctx.fillStyle = "#1b2535";
-  for (const wl of curFrame.explored_walls || []) ctx.fillRect(sx(wl[0]) - z/2, sy(wl[1]) - z/2, z, z);
-
-  // 2. Текущая активная область видимости + безопасные тропы + рельсы шаров
-  ctx.fillStyle = "#182436";
-  for (const c of curFrame.cells || []) {
+  const drawWoodFloor = (c, visible) => {
     const cx = sx(c[0]) - z/2, cy = sy(c[1]) - z/2;
-    ctx.fillRect(cx, cy, z - 0.35, z - 0.35);
-    if (z >= 14) {
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.08)";
-      ctx.lineWidth = 0.6;
-      ctx.strokeRect(cx, cy, z, z);
+    const alternate = (c[0] + c[1]) % 2 === 0;
+    ctx.fillStyle = visible ? (alternate ? "#80532f" : "#744927") : (alternate ? "#432e20" : "#3b281c");
+    ctx.fillRect(cx, cy, z, z);
+    if (z >= 8) {
+      ctx.strokeStyle = visible ? "#4c2e19" : "#2c1e16";
+      ctx.lineWidth = Math.max(0.6, z * 0.035);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy); ctx.lineTo(cx + z, cy);
+      ctx.moveTo(cx, cy + z/2); ctx.lineTo(cx + z, cy + z/2);
+      const joint = alternate ? z * 0.25 : z * 0.75;
+      ctx.moveTo(cx + joint, cy); ctx.lineTo(cx + joint, cy + z/2);
+      ctx.stroke();
     }
-  }
+    if (z >= 14) {
+      ctx.strokeStyle = visible ? "rgba(230, 177, 108, 0.22)" : "rgba(170, 123, 75, 0.12)";
+      ctx.lineWidth = 0.6;
+      ctx.beginPath();
+      ctx.moveTo(cx + z*0.1, cy + z*0.3); ctx.lineTo(cx + z*0.85, cy + z*0.3);
+      ctx.moveTo(cx + z*0.25, cy + z*0.75); ctx.lineTo(cx + z*0.9, cy + z*0.75);
+      ctx.stroke();
+    }
+  };
+  // 1. Разведанный деревянный настил вне текущего обзора.
+  for (const c of curFrame.explored_cells || []) drawWoodFloor(c, false);
+
+  // 2. Текущий обзор + безопасные тропы + рельсы шаров.
+  for (const c of curFrame.cells || []) drawWoodFloor(c, true);
+  drawPassages(curFrame,sx,sy,z);
+  drawBranchStrategy(curFrame,sx,sy,z);
   if (layers.safe && curFrame.verified_safe) {
     ctx.fillStyle = "rgba(16, 185, 129, 0.11)";
     for (const sc of curFrame.verified_safe) ctx.fillRect(sx(sc[0]) - z/2, sy(sc[1]) - z/2, z - 0.4, z - 0.4);
@@ -873,8 +1162,10 @@ function renderFrame() {
     ctx.fillStyle = "rgba(244, 63, 94, 0.16)";
     for (const bl of curFrame.ball_lanes) ctx.fillRect(sx(bl[0]) - z/2, sy(bl[1]) - z/2, z - 0.4, z - 0.4);
   }
-  // Объёмные каменные стены в активном обзоре
-  for (const wl of curFrame.walls || []) {
+  // Все обнаруженные стены остаются яркими за пределами текущего обзора.
+  const knownWalls = new Map();
+  for (const wl of [...(curFrame.explored_walls || []), ...(curFrame.walls || [])]) knownWalls.set(String(wl), wl);
+  for (const wl of knownWalls.values()) {
     const wx = sx(wl[0]) - z/2, wy = sy(wl[1]) - z/2;
     ctx.fillStyle = "#475569";
     ctx.fillRect(wx, wy, z, z);
@@ -893,6 +1184,8 @@ function renderFrame() {
       }
     }
   }
+
+  drawArenaRadii(curFrame, sx, sy, z);
 
   // Открытые стационарные ловушки (бездонные люки и спиральные телепорты)
   for (const st of curFrame.known_static_traps || []) {
@@ -938,7 +1231,7 @@ function renderFrame() {
       }
     }
   } else {
-    const r5 = (exitCenter[0] === 0 && exitCenter[1] === 0) ? 1 : 5;
+    const r5 = 5;
     ctx.fillRect(sx(exitCenter[0]) - (z * r5)/2, sy(exitCenter[1]) - (z * r5)/2, z * r5, z * r5);
     ctx.strokeRect(sx(exitCenter[0]) - (z * r5)/2, sy(exitCenter[1]) - (z * r5)/2, z * r5, z * r5);
   }
@@ -954,6 +1247,7 @@ function renderFrame() {
   ctx.restore();
 
   // Реалистичный лут: монеты, ломтики сыра, экипировка, мешки
+  drawRememberedLoot(curFrame,sx,sy,z);
   for (const cn of curFrame.coins || []) drawGoldCoin(sx(cn[0]), sy(cn[1]), z);
   for (const ch of curFrame.cheese || []) drawCheeseWedge(sx(ch[0]), sy(ch[1]), z);
   for (const [arr, kind] of [
@@ -1024,6 +1318,8 @@ function renderFrame() {
     }
   }
 
+  drawSquadGoals(curFrame,liveMice,sx,sy,z);
+
   // Крестики погибших мышей текущего похода (до эвакуации / респавна нового отряда)
   for (const dm of curFrame.dead_mice || []) {
     const p = dm.position; if (!p) continue;
@@ -1048,10 +1344,13 @@ function renderFrame() {
 
   // Катящиеся шары (+ вектор движения на 6 клеток вперёд)
   const prevTraps = (prevFrame && prevFrame.traps) || [];
-  for (const [ballIndex, tr] of (curFrame.traps || []).entries()) {
+  const timelineTurn = prevFrame && animDurMs > 0 && curFrame.turnNo >= prevFrame.turnNo
+    ? Number(prevFrame.turnNo) + (curFrame.turnNo-prevFrame.turnNo)*alpha : undefined;
+  const displayedBalls = mode === "live" ? liveMotion.ballsAt(nowMs) : timelineBalls.poses(timelineTurn);
+  for (const tr of displayedBalls) {
     const p = tr.position || tr; if (!p) continue;
     let drawX = p[0], drawY = p[1];
-    const ballPose = mode === "live" ? liveMotion.pose(`ball:${ballIndex}`, nowMs) : null;
+    const ballPose = mode === "live" || tr.inferred ? tr.pose : null;
     if (ballPose) { drawX = ballPose.pos[0]; drawY = ballPose.pos[1]; }
     else if (mode !== "live" && alpha < 1 && prevTraps.length) {
       let bestP = null, bestD = 9;
@@ -1064,6 +1363,8 @@ function renderFrame() {
       if (bestP) { drawX = bestP[0] + (p[0] - bestP[0]) * alpha; drawY = bestP[1] + (p[1] - bestP[1]) * alpha; }
     }
     const cx = sx(drawX), cy = sy(drawY);
+    ctx.save();
+    if (tr.inferred) ctx.globalAlpha = 0.6;
     if (layers.balls && tr.facing && DIRS[String(tr.facing).toLowerCase()]) {
       const dv = ballPose ? [Math.round(Math.cos(ballPose.angle)), Math.round(Math.sin(ballPose.angle))]
         : DIRS[String(tr.facing).toLowerCase()];
@@ -1089,6 +1390,7 @@ function renderFrame() {
       ctx.restore();
     }
     drawSpikedBall(cx, cy, z, nowMs);
+    ctx.restore();
   }
 
   // Враги — злобные боевые крысы (с интерполяцией, поворотом по facing и клыками)

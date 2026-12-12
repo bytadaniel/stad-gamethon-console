@@ -9,6 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .knowledge import MapHistory
+else:
+    from knowledge import MapHistory
+
 
 HTML_PATH = Path(__file__).resolve().parent / "visualizer.html"
 
@@ -69,6 +74,7 @@ class FrameIndexCache:
         ball_lanes: dict[tuple[int, int], int],
         static_traps: list[tuple[tuple[int, int], str, int, int]],
         frame_history: list[dict[str, Any]],
+        knowledge: MapHistory,
     ) -> int:
         f.seek(offset)
         while True:
@@ -88,6 +94,7 @@ class FrameIndexCache:
             move_reasons: dict[str, str] = {}
             enemy_pts: list[list[int]] = []
             turn_no = idx
+            frame = None
             try:
                 obj = json.loads(stripped.decode("utf-8", errors="replace"))
                 frame = unwrap_frame(obj) if isinstance(obj, dict) else None
@@ -140,6 +147,7 @@ class FrameIndexCache:
                                             ball_lanes.setdefault(c, idx)
             except Exception:
                 pass
+            knowledge.observe(frame if isinstance(frame,dict) else {},idx)
             frame_history.append({
                 "turn": turn_no,
                 "mice": mice_map,
@@ -293,9 +301,10 @@ class FrameIndexCache:
                 ball_lanes: dict[tuple[int, int], int] = {}
                 static_traps: list[tuple[tuple[int, int], str, int, int]] = []
                 frame_history: list[dict[str, Any]] = []
+                knowledge = MapHistory()
                 with file_path.open("rb") as f:
                     new_offset = self._scan_from(
-                        f, 0, offsets, first_seen_cell, first_seen_wall, safe_cells, ball_lanes, static_traps, frame_history
+                        f, 0, offsets, first_seen_cell, first_seen_wall, safe_cells, ball_lanes, static_traps, frame_history, knowledge
                     )
                 entry = {
                     "size": size,
@@ -308,6 +317,7 @@ class FrameIndexCache:
                     "ball_lanes": ball_lanes,
                     "static_traps": static_traps,
                     "frame_history": frame_history,
+                    "knowledge": knowledge,
                 }
                 self._entries[file_path] = entry
             elif size > entry["offset"] or mtime != entry["mtime"]:
@@ -329,6 +339,7 @@ class FrameIndexCache:
                         ball_lanes,
                         static_traps,
                         frame_history,
+                        entry['knowledge'],
                     )
                 entry["size"] = size
                 entry["mtime"] = mtime
@@ -374,6 +385,8 @@ class FrameIndexCache:
             frame["ball_lanes"] = known_ball_lanes
             frame["known_static_traps"] = known_static_traps
             frame.update(overlay)
+            with self._lock:
+                frame.update(entry['knowledge'].view(idx,frame.get('size')))
         return {"total_frames": total, "index": idx, "frame": frame}
 
 
