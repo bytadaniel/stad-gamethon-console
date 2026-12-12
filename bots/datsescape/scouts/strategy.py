@@ -82,6 +82,7 @@ class ScoutsStrategy:
         self.route_check_turn = -(10**9)
         self.rush_cache: dict[str, tuple[list[Vec2], int]] = {}  # путь ведущего: mid -> (путь, ход)
         self.rush_fail: dict[str, int] = {}  # mid -> ход, когда A* не дотянулся до центра
+        self._zone_map: dict[Vec2, float] = {}
 
     # ================================================================= entry
     def plan(self, state: dict[str, Any], memory: MapMemory) -> tuple[dict[str, Any], dict[str, list[list[int]]]]:
@@ -134,6 +135,7 @@ class ScoutsStrategy:
         self._update_axis(infos)
 
         self.phase = self._decide_phase()
+        self._zone_map = self._spawn_zone_cost()
         if self.phase == PHASE_RUSH:
             return self._plan_rush(state, memory, mice, infos)
         self.groups, self.group_of = {}, {}
@@ -181,8 +183,9 @@ class ScoutsStrategy:
         elapsed = (time.perf_counter() - getattr(self, "t0", 0.0)) * 1000.0
         if elapsed >= self.cfg.plan_soft_ms:
             return max(400, n // 8)
-        # Один поиск не должен съесть остаток хода: ~0.06 мс на раскрытие (с функцией стоимости).
-        return max(400, min(n, int((self.cfg.plan_soft_ms * 2 - elapsed) / 0.06)))
+        # Один поиск не должен съесть остаток хода: ~0.06-0.08 мс на раскрытие (с функцией стоимости);
+        # берём 0.08 — с 0.06 ход в симе доходил до 300-400 мс (сзади ещё поиски других мышей).
+        return max(400, min(n, int((self.cfg.plan_soft_ms * 2 - elapsed) / 0.08)))
 
     def _emit(
         self,
@@ -270,11 +273,18 @@ class ScoutsStrategy:
             self.groups_key = key
             self.rush_cache.clear()
             self.rush_fail.clear()
-        # Хрупкий ведущий (следующий люк его убьёт) уступает место заметно более здоровому ведомому.
+        # Ведущий первым наступает на скрытый люк (50): хрупкий ведущий там погибает (живой test-21).
+        # Проверяем каждый ход, но с гистерезисом (без перебросов туда-сюда): ведущий меняется, только
+        # если он хрупкий (HP <= fragile_hp), а самый здоровый в группе крепче его на rush_swap_hp.
         hp = {i.id: i.hp for i in infos}
         for ms in groups.values():
-            if len(ms) >= 2 and hp[ms[0]] <= cfg.fragile_hp and hp[ms[1]] >= hp[ms[0]] + cfg.rush_swap_hp:
-                ms[0], ms[1] = ms[1], ms[0]
+            if len(ms) >= 2:
+                cur = ms[0]
+                best = max(ms[1:], key=lambda i: (hp[i], i))
+                if hp[cur] <= cfg.fragile_hp and hp[best] >= hp[cur] + cfg.rush_swap_hp:
+                    ms.remove(best)
+                    ms.insert(0, best)
+                    self.leader_swaps = getattr(self, "leader_swaps", 0) + 1
         self.groups = groups
         self.group_of = {mid: g for g, ms in groups.items() for mid in ms}
 
@@ -354,23 +364,46 @@ class ScoutsStrategy:
         mid = str(m["id"])
         pos = self.positions[mid]
         if int(m.get("hp") or 0) <= cfg.rush_heal_hp and mouse_cheese(m) > 0 and pos not in self.sweep_hard:
-            if not self._leaving_spawn(pos):
+            if not self._leaving_spawn(pos) and pos not in self.enemy_threat:
                 return {"id": mid, "heal": 2 if mouse_cheese(m) >= 2 else 1}
         if cfg.dash_attack:
             cmd = self._dash(m)
             if cmd is not None:
                 return cmd
+        here_t = self.enemy_threat.get(pos, 0)
+        if here_t and int(m.get("hp") or 0) <= cfg.flee_hp:
+            # Побитая мышь в зоне рывка врага: уходит из зоны (подальше от врага, к центру), а не стоит.
+            cmd = self._flee(m)
+            if cmd is not None:
+                return cmd
+        cmd = self._rush_plan(m)
+        if here_t and not (cmd is not None and ("target" in cmd or "heal" in cmd)):
+            # Обычный ход оставляет в зоне не мельче, чем сейчас (стоим/топчемся) — отходим из неё.
+            end_t = self.enemy_threat.get(tuple(cmd["path"][-1]), 0) if cmd and cmd.get("path") else here_t
+            if end_t >= here_t:
+                alt = self._flee(m)
+                if alt is not None and self.enemy_threat.get(tuple(alt["path"][-1]), 0) < end_t:
+                    return alt
+        return cmd
+
+    def _rush_plan(self, m: dict[str, Any]) -> dict[str, Any] | None:
+        cfg = self.cfg
+        mid = str(m["id"])
+        pos = self.positions[mid]
         if self._leaving_spawn(pos) and self._slow(mid):
             cmd = self._escape_spawn(m)
             if cmd is not None:
                 return cmd
         if self.roles.get(mid) == RUSH_FOLLOWER:
             # У спавна (в бою — сток HP) и после застревания ведомый не ждёт ведущего, а идёт сам.
+            # Хрупкий ведомый (следующий люк убьёт) сам сквозь туман не идёт, пока есть за кем идти.
             g = self.groups.get(self.group_of.get(mid, -1)) or [mid]
             lpos = self.positions.get(g[0])
+            hp_l = int((self.mice_by_id.get(g[0]) or {}).get("hp") or 0)
+            fragile = int(m.get("hp") or 0) <= cfg.fragile_hp < hp_l  # хрупкий за здоровым ведущим
             # Ведущий сам ещё в зоне спавна — не идём за ним обратно в зону (качели «вышел-вернулся»).
             in_zone = self._leaving_spawn(pos) or (lpos is not None and self._leaving_spawn(lpos))
-            if not in_zone and self.still.get(mid, 0) < cfg.rush_stall_turns:
+            if not in_zone and (self.still.get(mid, 0) < cfg.rush_stall_turns or fragile):
                 cmd = self._rush_follow(m)
                 if cmd is not None and (cmd.get("path") or "heal" in cmd or "target" in cmd):
                     return cmd
@@ -421,6 +454,68 @@ class ScoutsStrategy:
             return None
         self.goals[mid] = list(best[1])
         return self._follow(m, res.path_to(best[1]))
+
+    def _flee(self, m: dict[str, Any]) -> dict[str, Any] | None:
+        """Отход из зоны рывка врага на полной скорости по известному полу: конец хода — мельче всего
+        в зоне (лучше вне её), не в своей зоне спавна, по пройденным клеткам, ближе к центру.
+        Без шагов в туман, через линию шара и в занятые клетки."""
+        k = self.k
+        mid = str(m["id"])
+        pos = self.positions[mid]
+        speed = max(1, int(m.get("speed") or 5))
+        occ = self._occupied(mid)
+        hard = self.sweep_hard if pos not in self.sweep_hard else set()
+        threat, safe = self.enemy_threat, k.safe
+
+        def cost(c: Vec2) -> Optional[float]:
+            if c in occ or c in hard or not k.is_open(c):
+                return None
+            return 1.0 if c in safe else 1.5
+
+        res = search(pos, cost, max_dist=2.0 * speed, max_expansions=self._budget(600))
+        best: tuple[tuple, list[Vec2]] | None = None
+        for c in res.dist:
+            if c == pos or c in self.reserved_ends:
+                continue
+            path = res.path_to(c)
+            if len(path) > speed:
+                continue
+            key = (threat.get(c, 0), self._own_spawn_zone(c), sum(1 for q in path if q not in safe),
+                   k.dist_to_center(c), -len(path))
+            if best is None or key < best[0]:
+                best = (key, path)
+        if best is None:
+            return None
+        path = best[1]
+        self.goals[mid] = list(path[-1])
+        self.intended[mid] = path
+        self.flees = getattr(self, "flees", 0) + 1
+        return {"id": mid, "path": [list(c) for c in path]}
+
+    def _own_spawn_zone(self, c: Vec2) -> bool:
+        """Клетка в своей зоне спавна этого похода (Чебышёв <= spawn_exit_radius)."""
+        sp = self.k.exp_spawn
+        return sp is not None and max(abs(c[0] - sp[0]), abs(c[1] - sp[1])) <= self.cfg.spawn_exit_radius
+
+    def _spawn_zone_cost(self) -> dict[Vec2, float]:
+        """Доплата за клетку своей зоны спавна: spawn_zone_cost + 0.5 за каждый шаг ближе к её центру.
+        Применяется к мыши, уже вышедшей из зоны: обратно в зону она не планирует без крайней нужды
+        (в бою там сток HP и чужие мыши, живой test-21). Действует в рывке и после фазы лута у спавна.
+        Словарь клетка -> доплата (~225 клеток): в функциях стоимости это один dict.get."""
+        k, cfg = self.k, self.cfg
+        sp = k.exp_spawn
+        if sp is None or not cfg.spawn_zone_cost or (
+            self.phase != PHASE_RUSH and k.expedition_turn < cfg.spawn_loot_turns
+        ):
+            return {}
+        r = cfg.spawn_exit_radius
+        base = float(cfg.spawn_zone_cost)
+        sx, sy = sp
+        return {
+            (sx + dx, sy + dy): base + 0.5 * (r - max(abs(dx), abs(dy)))
+            for dx in range(-r, r + 1)
+            for dy in range(-r, r + 1)
+        }
 
     def _leader_away(self, mid: str) -> bool:
         g = self.groups.get(self.group_of.get(mid, -1)) or []
@@ -515,12 +610,28 @@ class ScoutsStrategy:
         near_walls, wall_k = self._near_walls, cfg.fog_wall_pct / 100.0
         unwalked = 1.0 + cfg.rush_unwalked_pct / 100.0
         fog += unwalked - 1.0
+        hp = int((self.mice_by_id.get(mid) or {}).get("hp") or 100)
+        if hp <= cfg.fragile_hp:
+            # Хрупкая мышь (люк 50 её убьёт; живой test-21: 25/50 HP гибли на люках в тумане).
+            # Есть в группе мышь здоровее — в неизвестное идёт она, а хрупкая держится пройденного
+            # (сюда хрупкая попадает, только если идёт сама: ведомый без дороги, ведущий до смены).
+            # Одна или все в группе хрупкие — туман лишь умеренно дороже: идти к центру всё равно надо,
+            # а штраф исхоженных клеток (visits) не даёт кружить по пройденному.
+            g = self.groups.get(self.group_of.get(mid, -1)) or [mid]
+            hp_of = lambda i: int((self.mice_by_id.get(i) or {}).get("hp") or 0)
+            healthier = any(hp_of(o) > cfg.fragile_hp for o in g if o != mid)
+            extra = float(cfg.rush_fragile_cost) if healthier else float(cfg.rush_fragile_solo_cost)
+            unwalked += extra
+            fog += extra
+        # Зона спавна дорога только для мыши, которая уже вышла из неё: назад не планируем. Изнутри
+        # выходим обычным путём (доплата изнутри уводила A* в обход по извилистому выходу, сим 102/103/105).
+        zone = (lambda c, d=0.0: d) if self._own_spawn_zone(self.positions.get(mid, (0, 0))) else self._zone_map.get
 
         def cost(c: Vec2) -> Optional[float]:
             if c in walls or c in spawn_blocks or c in hatches or c in teleports:
                 return None
             if c in occ:
-                return occ_k  # другая мышь стоит: в коридоре шириной 2 обходим сбоку
+                return occ_k + zone(c, 0.0)  # другая мышь стоит: в коридоре шириной 2 обходим сбоку
             if c in safe:
                 base = 1.0
             elif c in floor:
@@ -532,6 +643,9 @@ class ScoutsStrategy:
                 return None
             if c in hard:
                 return 60.0
+            z = zone(c)
+            if z:
+                base += z
             t = threat.get(c)
             if t:
                 base += enemy_k * (0.5 + t / 10.0)
@@ -636,6 +750,13 @@ class ScoutsStrategy:
             "scouts_safe_count": len(k.safe),
             "scouts_frontier_count": len(k.frontier),
             "scouts_threat_count": len(getattr(self, "enemy_threat", ())),
+            # Враги в state не пишутся в JSONL — компактно: [id[:8], x, y, facing, hp, dashCooldown, возраст].
+            "scouts_enemies": [
+                [str(en.get("id"))[:8], *(pt(en.get("position")) or (0, 0)), str(en.get("facing", ""))[:1],
+                 int(en.get("hp") or 0), int(en.get("dashCooldown") or 0), age]
+                for en, age in getattr(self, "enemies", ())
+            ],
+            "scouts_flees": getattr(self, "flees", 0),
             "scouts_dashes": getattr(self, "events_dash", 0),
             "scouts_dead_count": len(k.dead),
             "scouts_explore": {mid: list(t[0]) for mid, t in self.explore.items()},
@@ -661,6 +782,10 @@ class ScoutsStrategy:
             return {"id": str(m["id"]), "heal": n}
         if self.cfg.dash_attack:
             cmd = self._dash(m)
+            if cmd is not None:
+                return cmd
+        if hp <= self.cfg.flee_hp and pos in self.enemy_threat:
+            cmd = self._flee(m)
             if cmd is not None:
                 return cmd
         if self._leaving_spawn(pos) and role != SPAWN_LOOT and self._slow(str(m["id"])):
@@ -793,6 +918,9 @@ class ScoutsStrategy:
             turns_d = -(-max(d, 1.0) // speed) * speed
             score = turns_d + 0.1 * d + w * k.dist_to_center(c) - 1.5 * k.unknown_neighbors(c)
             score += side_k * wrong(c)
+            t = self.enemy_threat.get(c)
+            if t:
+                score += 2.0 * t  # граница у врага — плохая цель (стоять там и разведывать)
             if any(manhattan(c, o) <= cfg.crowd_radius for o in others):
                 score += cfg.crowd_penalty
             if cur is not None and c == cur[0]:
@@ -995,6 +1123,9 @@ class ScoutsStrategy:
         occ_k = float(self.cfg.occupied_cost)
         halo, halo_k = k.spawn_halo, float(self.cfg.spawn_halo_cost)
         near_walls, wall_k = self._near_walls, self.cfg.fog_wall_pct / 100.0
+        # Зона спавна дорога только для мыши, которая уже вышла из неё: назад не планируем. Изнутри
+        # выходим обычным путём (доплата изнутри уводила A* в обход по извилистому выходу, сим 102/103/105).
+        zone = (lambda c, d=0.0: d) if self._own_spawn_zone(self.positions.get(mid, (0, 0))) else self._zone_map.get
 
         def cost(c: Vec2) -> Optional[float]:
             if c in walls or c in spawn_blocks or c in hatches or c in teleports:
@@ -1002,7 +1133,7 @@ class ScoutsStrategy:
             if c in hard:
                 return 60.0
             if c in occ:
-                return occ_k
+                return occ_k + zone(c, 0.0)
             if c in safe:
                 base = 1.0
             elif c in floor:
@@ -1021,6 +1152,9 @@ class ScoutsStrategy:
                 base += 2.0
             if halo and c in halo:
                 base += halo_k
+            z = zone(c)
+            if z:
+                base += z
             if c in probe_cells:
                 base += 1.5  # разводим зонды по разным коридорам
             if c in trail:
@@ -1132,13 +1266,17 @@ class ScoutsStrategy:
         coins = mouse_coins(m)
         prefix = path[:speed]
         self.intended[mid] = prefix
+        pos = self.positions.get(mid)
         # Ходы выполняются в порядке команд: клетка другой нашей мыши — столкновение, режем до неё.
+        # Линия шара (его клетка и ход по направлению, sweep_hard) — режем перед ней: поиск лишь
+        # штрафует такие клетки, и путь, где обхода нет, шёл прямо сквозь шар (живой test-21, t653).
+        # Если мышь уже стоит на линии — уходить можно и вдоль неё.
         occ = self._occupied(mid)
+        hard = self.sweep_hard if pos not in self.sweep_hard else ()
         for i, c in enumerate(prefix):
-            if c in occ:
+            if c in occ or c in hard:
                 prefix = prefix[:i]
                 break
-        pos = self.positions.get(mid)
         here_threat = pos in self.enemy_threat
         # Первый проход: не заканчиваем ход в зоне рывка врага. Второй — можно (с монетами — нет),
         # если и так стоим под ударом: лучше сдвинуться, чем стоять.
@@ -1211,6 +1349,8 @@ class ScoutsStrategy:
         for en in state.get("enemy") or ():
             if isinstance(en, dict) and en.get("id") and pt(en.get("position")) is not None:
                 self.enemy_mem[str(en["id"])] = (en, turn)
+        # Новый раунд/откат номера хода — старые снимки не годятся.
+        self.enemy_mem = {i: v for i, v in self.enemy_mem.items() if 0 <= turn - v[1]}
         out = []
         for eid, (en, seen) in list(self.enemy_mem.items()):
             age = turn - seen
@@ -1222,15 +1362,17 @@ class ScoutsStrategy:
 
     def _enemy_threat(self) -> dict[Vec2, int]:
         """Клетки, куда враг может ударить рывком на этом ходу: путь (не прямая!) длиной
-        до 8 + (speed-5) + 1 от врага с готовым рывком. Призраку добавляем его ходы вслепую."""
+        до 8 + (speed-5) + 1 от врага с готовым рывком. Призраку (не виден 1 ход) — плюс один его ход,
+        не больше: раньше зона призрака росла на speed за каждый ход возраста (2 хода — радиус 19,
+        ~760 клеток на врага), и с парой врагов «опасно» было всё вокруг (живой test-21: 1000-2800 клеток)."""
         k = self.k
         out: dict[Vec2, int] = {}  # клетка -> «глубина» в зоне (сколько клеток рывка остаётся в запасе)
         for en, age in self.enemies:
             if int(en.get("dashCooldown") or 0) - age > 1:
                 continue
             ep = pt(en.get("position"))
-            speed = int(en.get("speed") or 5)
-            reach = 8 + (speed - 5) + 1 + speed * age
+            speed = max(1, int(en.get("speed") or 5))
+            reach = 8 + (speed - 5) + 1 + (speed if age > 0 else 0)
             frontier = [ep]
             seen = {ep}
             out[ep] = max(out.get(ep, 0), reach + 1)
@@ -1264,10 +1406,14 @@ class ScoutsStrategy:
         coins = mouse_coins(m)
         dash_range = 8 + (int(m.get("speed") or 5) - 5)
         others = {p for i, p in self.positions.items() if i != mid}
+        cfg_ret = bool(self.cfg.dash_retaliate)
         best = None
         for en, age in self.enemies:
             if age > 0 or int(en.get("immunityTurns") or 0) > 0 or not en.get("id"):
                 continue
+            seen_by = en.get("seenBy")
+            if isinstance(seen_by, list) and mid not in {str(x) for x in seen_by}:
+                continue  # сервер: «target is not an enemy visible to this mouse» (живой test-21)
             ep = pt(en.get("position"))
             if ep is None or manhattan(pos, ep) > dash_range + 1:
                 continue
@@ -1281,12 +1427,18 @@ class ScoutsStrategy:
             kill = dmg >= en_hp and hp > 20
             # В спину (50) — только почти целыми и когда враг не успеет ответить рывком.
             backstab = dmg >= 50 and hp >= 85 and coins == 0 and int(en.get("dashCooldown") or 0) > 1
-            if not (kill or backstab):
+            # Ответный удар: враг только что бил (перезарядка >= 2 — ответить не успеет), мы целы и пусты.
+            # Несколько наших мышей добивают его за ход-два, вместо того чтобы весь поход убегать
+            # от погони на равной скорости.
+            retaliate = (cfg_ret and dmg >= 20 and hp > self.cfg.flee_hp + 10 and coins == 0
+                         and int(en.get("dashCooldown") or 0) >= 2)
+            if not (kill or backstab or retaliate):
                 continue
             if stop == pos:
                 path = [ep]
             else:
-                res = search(pos, lambda c: 1.0 if (k.is_open(c) and c not in others) else None,
+                hard = self.sweep_hard
+                res = search(pos, lambda c: 1.0 if (k.is_open(c) and c not in others and c not in hard) else None,
                              target=stop, max_dist=dash_range, max_expansions=600)
                 if stop not in res.dist:
                     continue

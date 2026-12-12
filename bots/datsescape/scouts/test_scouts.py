@@ -10,6 +10,7 @@ if str(BOT_DIR) not in sys.path:
     sys.path.insert(0, str(BOT_DIR))
 
 from planner import MapMemory  # noqa: E402
+from scouts.paths import manhattan  # noqa: E402
 from scouts import ScoutsConfig, ScoutsStrategy  # noqa: E402
 from scouts.roles import (  # noqa: E402
     CARRIER,
@@ -447,6 +448,147 @@ class RushTests(unittest.TestCase):
         cost = s._rush_cost("a")
         self.assertIsNone(cost((6, 5)))
         self.assertGreater(cost((7, 6)), cost((3, 9)))
+
+
+
+class LiveTest21Tests(unittest.TestCase):
+    """Живой dats-escape-test-21: хрупкие ведущие гибли на люках в тумане, ведомый шёл сквозь шар,
+    зона угрозы врага разрасталась до 1000-2800 клеток, отряд топтался у спавна под рывками."""
+
+    @staticmethod
+    def _enemy(pos, cd=0, facing="left", seen_by=None):
+        en = {"id": "e1", "position": list(pos), "facing": facing, "hp": 100, "speed": 5,
+              "dashCooldown": cd, "immunityTurns": 0, "pocket": {"coins": 0}, "equipment": {}}
+        if seen_by is not None:
+            en["seenBy"] = seen_by
+        return en
+
+    # --- 1. лидер и туман ---
+    def _pair(self, hp_a, hp_b):
+        s = ScoutsStrategy(rcfg())
+        mem = MapMemory()
+        s.plan(gap_state(5, [mouse("a", (8, 20), hp=100), mouse("b", (4, 20), hp=100)]), mem)
+        self.assertEqual(s.groups[0][0], "a")
+        s.plan(gap_state(6, [mouse("a", (8, 20), hp=hp_a), mouse("b", (4, 20), hp=hp_b)]), mem)
+        return s
+
+    def test_leader_swap_hysteresis(self):
+        self.assertEqual(self._pair(50, 100).groups[0][0], "b")  # хрупкий ведущий, ведомый крепче на 50
+        self.assertEqual(self._pair(70, 100).groups[0][0], "a")  # ведущий не хрупкий — не меняем
+        self.assertEqual(self._pair(50, 70).groups[0][0], "a")   # разница меньше rush_swap_hp
+        s = self._pair(50, 100)
+        # После смены — без обратного переброса, пока новый ведущий не станет хрупким.
+        s.plan(gap_state(7, [mouse("a", (8, 20), hp=50), mouse("b", (4, 20), hp=75)]), MapMemory())
+        self.assertEqual(s.groups[0][0], "b")
+
+    def test_fragile_fog_cost_only_when_groupmate_can_lead(self):
+        fog = (15, 20)  # туман на пути к центру
+        s = ScoutsStrategy(rcfg())
+        payload, _ = s.plan(gap_state(5, [mouse("a", (8, 20), hp=25), mouse("b", (4, 20), hp=25)]), MapMemory())
+        healthy = ScoutsStrategy(rcfg())
+        healthy.plan(gap_state(5, [mouse("a", (8, 20), hp=100), mouse("b", (4, 20), hp=100)]), MapMemory())
+        base = healthy._rush_cost("a")(fog)
+        # Все в группе хрупкие: туман лишь умеренно дороже — идти к центру всё равно надо.
+        self.assertLessEqual(s._rush_cost("a")(fog) - base, 2.0)
+        lead = next(c for c in payload["mice"] if c["id"] == s.groups[0][0])
+        self.assertGreater(lead["path"][-1][0], 8)  # хрупкий ведущий без здоровых всё равно идёт к центру
+        # Рядом есть здоровый: хрупкому туман и непройденный пол дороги.
+        s2 = ScoutsStrategy(rcfg())
+        s2.plan(gap_state(5, [mouse("a", (8, 20), hp=100), mouse("b", (4, 20), hp=25)]), MapMemory())
+        self.assertGreaterEqual(s2._rush_cost("b")(fog) - base, cfg().rush_fragile_cost)
+
+    # --- 2. шар ---
+    def test_path_stops_before_ball_line(self):
+        """Шар поперёк коридора: поиск лишь штрафует его клетки, путь обрезается перед линией."""
+        s = ScoutsStrategy(rcfg())
+        s.k.safe.update({(x, 20) for x in range(2, 13)})
+        ball = {"position": [6, 20], "type": "ball", "facing": "up"}
+        st = gap_state(5, [mouse("a", (12, 20)), mouse("b", (3, 20))])
+        st["traps"] = [ball]
+        payload, _ = s.plan(st, MapMemory())
+        self.assertIn((6, 20), s.sweep_hard)
+        cmds = {c["id"]: c for c in payload["mice"]}
+        self.assertEqual(s.roles["b"], RUSH_FOLLOWER)
+        for c in cmds["b"].get("path") or ():
+            self.assertNotIn(tuple(c), s.sweep_hard)
+            self.assertLess(c[0], 6)
+
+    def test_mouse_on_ball_line_may_leave_along_it(self):
+        s = ScoutsStrategy(rcfg())
+        ball = {"position": [6, 20], "type": "ball", "facing": "left"}
+        st = gap_state(5, [mouse("a", (5, 20))])
+        st["traps"] = [ball]
+        payload, _ = s.plan(st, MapMemory())
+        self.assertIn((5, 20), s.sweep_hard)
+        self.assertTrue(payload["mice"][0].get("path"))
+
+    # --- 3. враг ---
+    def test_threat_zone_is_dash_reach_and_ghost_expires(self):
+        s = ScoutsStrategy(rcfg())
+        mem = MapMemory()
+        mice = [mouse("a", (5, 5))]
+        s.plan(open_state(5, mice) | {"enemy": [self._enemy((20, 5))]}, mem)
+        n0 = len(s.enemy_threat)
+        self.assertLessEqual(n0, 2 * 10 * 11 + 1)  # ромб радиуса 10 (рывок 8 + 1 + своя клетка)
+        self.assertIn((11, 5), s.enemy_threat)
+        self.assertNotIn((5, 5), s.enemy_threat)
+        s.plan(open_state(6, mice), mem)  # враг ушёл из вида: призрак + один его ход
+        n1 = len(s.enemy_threat)
+        self.assertGreater(n1, n0)
+        self.assertLessEqual(n1, 2 * 15 * 16 + 1)
+        s.plan(open_state(7, mice), mem)  # второй ход без врага — забыт
+        self.assertEqual(len(s.enemy_threat), 0)
+        self.assertEqual(s.log_fields()["scouts_enemies"], [])
+
+    def test_enemies_logged(self):
+        s = ScoutsStrategy(rcfg())
+        s.plan(open_state(5, [mouse("a", (5, 5))]) | {"enemy": [self._enemy((20, 5), cd=2)]}, MapMemory())
+        self.assertEqual(s.log_fields()["scouts_enemies"], [["e1", 20, 5, "l", 100, 2, 0]])
+
+    def test_low_hp_mouse_flees_enemy_zone(self):
+        s = ScoutsStrategy(rcfg())
+        mem = MapMemory()
+        s.k.safe.update({(x, y) for x in range(3, 10) for y in range(3, 10)})
+        st = open_state(20, [mouse("a", (6, 6), hp=40)])
+        st["enemy"] = [self._enemy((3, 3), facing="right")]
+        payload, _ = s.plan(st, mem)
+        here = s.enemy_threat.get((6, 6), 0)
+        self.assertGreater(here, 0)
+        cmd = payload["mice"][0]
+        self.assertTrue(cmd.get("path"), cmd)
+        end = tuple(cmd["path"][-1])
+        self.assertLess(s.enemy_threat.get(end, 0), here)
+        self.assertGreater(manhattan(end, (3, 3)), manhattan((6, 6), (3, 3)))
+
+    def test_no_dash_at_enemy_this_mouse_does_not_see(self):
+        s = ScoutsStrategy(cfg(probes_target=1))
+        weak = self._enemy((8, 20), cd=3, facing="right", seen_by=["other"]) | {"hp": 20}
+        payload, _ = s.plan(corridor_state(5, [mouse("p", (3, 20), facing="right")], extra={"enemy": [weak]}),
+                            MapMemory())
+        self.assertNotIn("target", payload["mice"][0])
+        s = ScoutsStrategy(cfg(probes_target=1))
+        weak["seenBy"] = ["p"]
+        payload, _ = s.plan(corridor_state(5, [mouse("p", (3, 20), facing="right")], extra={"enemy": [weak]}),
+                            MapMemory())
+        self.assertEqual(payload["mice"][0].get("target"), "e1")
+
+    def test_spawn_zone_costly_and_left_toward_center(self):
+        s = ScoutsStrategy(rcfg())
+        mem = MapMemory()
+        s.plan(open_state(1, [mouse(i, p) for i, p in zip("ab", [(4, 4), (5, 4)])]), mem)
+        sp = s.k.exp_spawn
+        self.assertIsNotNone(sp)
+        inside, outside = (sp[0] + 1, sp[1] + 1), (sp[0] + 9, sp[1] + 9)
+        # Изнутри зоны — обычный путь (без доплаты), чтобы не плутать по извилистому выходу.
+        self.assertLess(s._rush_cost("a")(inside), cfg().spawn_zone_cost)
+        # Ход 12, мышь снаружи у края зоны: зона для неё дорогая, путь к центру не заходит обратно.
+        st = open_state(12, [mouse("a", (sp[0] + 8, sp[1] + 5))])
+        st["cells"] += [[x, y] for x in range(3, 30) for y in range(3, 30)]
+        payload, _ = s.plan(st, mem)
+        cost = s._rush_cost("a")
+        self.assertGreater(cost(inside), cost(outside) + cfg().spawn_zone_cost - 1)
+        for c in payload["mice"][0].get("path") or ():
+            self.assertFalse(s._own_spawn_zone(tuple(c)), c)
 
 
 if __name__ == "__main__":
