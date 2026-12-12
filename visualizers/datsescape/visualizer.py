@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import threading
 import urllib.parse
 from http import HTTPStatus
@@ -428,6 +429,40 @@ def make_handler(logs_dir: Path) -> type[BaseHTTPRequestHandler]:
                 return
             if parsed.path == "/api/files":
                 self._send_json(HTTPStatus.OK, {"files": list_jsonl_files(logs_dir)})
+                return
+            if parsed.path == "/api/download":
+                file_arg = urllib.parse.parse_qs(parsed.query).get("file", [""])[0]
+                if not file_arg:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "file parameter required"})
+                    return
+                target = Path(file_arg).resolve()
+                if not target.is_relative_to(logs_dir.resolve()) or target.suffix != ".jsonl":
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Access denied"})
+                    return
+                try:
+                    source = target.open("rb")
+                except (FileNotFoundError, IsADirectoryError):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Log file not found"})
+                    return
+                with source:
+                    remaining = os.fstat(source.fileno()).st_size
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    filename = urllib.parse.quote(target.name, safe="")
+                    self.send_header("Content-Disposition", f"attachment; filename=recording.jsonl; filename*=UTF-8''{filename}")
+                    self.send_header("Content-Length", str(remaining))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    try:
+                        while remaining:
+                            chunk = source.read(min(65536, remaining))
+                            if not chunk:
+                                self.close_connection = True
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        self.close_connection = True
                 return
             if parsed.path == "/api/frame":
                 qs = urllib.parse.parse_qs(parsed.query)

@@ -60,6 +60,7 @@
     <strong>DatsEscape Visualizer</strong>
     <select id="fileSelect" style="min-width:230px" onchange="onFileChange(this.value)"></select>
     <button onclick="loadFiles(true)">Refresh</button>
+    <button id="downloadJsonl" onclick="downloadSelectedFile()" disabled>Скачать JSONL</button>
     <div style="display:flex; gap:4px;">
       <button class="mode-btn active-live" id="btnLive" onclick="setMode('live')">LIVE</button>
       <button class="mode-btn" id="btnTimeline" onclick="setMode('timeline')">TIMELINE</button>
@@ -302,8 +303,19 @@ function onFileChange(p) {
   liveMotion.reset();
   timelineBalls.reset();
   selectedFile = p; curIndex = 0; curFrame = null; prevFrame = null;
+  document.getElementById("downloadJsonl").disabled = !p;
   mouseColorMap.clear(); setFollow(null);
   fetchFrame(mode === "live" ? -1 : 0, false);
+}
+
+function downloadSelectedFile() {
+  if (!selectedFile) return;
+  const link = document.createElement("a");
+  link.href = `api/download?file=${encodeURIComponent(selectedFile)}`;
+  link.download = selectedFile.split(/[\\/]/).pop();
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
 }
 
 async function loadFiles(keep = false) {
@@ -311,7 +323,8 @@ async function loadFiles(keep = false) {
   const d = await res.json();
   const files = d.files || [];
   const sel = document.getElementById("fileSelect");
-  if (!files.length) { sel.innerHTML = '<option value="">No .jsonl files</option>'; return; }
+  document.getElementById("downloadJsonl").disabled = !files.length;
+  if (!files.length) { selectedFile=""; sel.innerHTML = '<option value="">No .jsonl files</option>'; return; }
   sel.innerHTML = files.map(f => `<option value="${f.path}">${f.label}</option>`).join("");
   if (keep && selectedFile && files.some(f => f.path === selectedFile)) sel.value = selectedFile;
   else { selectedFile = files[0].path; sel.value = selectedFile; fetchFrame(mode === "live" ? -1 : 0, false); }

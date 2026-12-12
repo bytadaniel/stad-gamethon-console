@@ -164,6 +164,30 @@ class ConsoleAuthTests(unittest.TestCase):
         console_app.make_handler(self.manager, auth_pass="new-private-password")
         self.assertNotEqual(self.manager.console_api_token, token)
 
+    def test_dashboard_download_streams_and_preserves_attachment(self):
+        cookie = self.login()
+        self.manager.get_dashboard_target.return_value = ("localhost", 9000)
+        payload = b'{"turnNo":1}\n' * 20000
+        source = io.BytesIO(payload)
+        upstream = mock.Mock()
+        upstream.status = 200
+        upstream.getheader.side_effect = lambda name: {
+            "Content-Disposition": "attachment; filename=round.jsonl",
+            "Content-Type": "application/x-ndjson",
+            "Content-Length": str(len(payload)),
+        }.get(name)
+        upstream.read.side_effect = source.read
+        with mock.patch.object(console_app.http.client, "HTTPConnection") as connect:
+            connect.return_value.getresponse.return_value = upstream
+            status, headers, body = self.request(
+                "GET", "/proxy/dashboard/id/api/download?file=round.jsonl", headers={"Cookie": cookie}
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(body, payload)
+        self.assertEqual(headers["Content-Disposition"], "attachment; filename=round.jsonl")
+        self.assertTrue(all(call.args == (65536,) for call in upstream.read.call_args_list))
+        connect.return_value.close.assert_called_once()
+
     def test_scheduler_clients_keep_game_and_console_credentials_separate(self):
         for world in ("snake3d", "datsescape"):
             spec = importlib.util.spec_from_file_location(

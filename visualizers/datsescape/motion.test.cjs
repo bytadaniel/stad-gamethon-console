@@ -178,6 +178,15 @@ test('canvas integration: duplicate polling keeps progress, timeline freezes, st
     assert.deepEqual(Array.from(result), expected);
   }
   await new Promise(resolve => setImmediate(resolve));
+  let downloaded, downloadClicks=0;
+  sandbox.document.createElement = () => (downloaded={click(){downloadClicks++;},remove(){}});
+  sandbox.document.body={appendChild(){}};
+  vm.runInContext('selectedFile="/logs/раунд 50.jsonl";downloadSelectedFile()',sandbox);
+  assert.equal(downloadClicks,1);
+  assert.equal(downloaded.href,`api/download?file=${encodeURIComponent('/logs/раунд 50.jsonl')}`);
+  assert.equal(downloaded.download,'раунд 50.jsonl');
+  vm.runInContext('selectedFile="";downloadSelectedFile()',sandbox);
+  assert.equal(downloadClicks,1);
   vm.runInContext('selectedFile="test"', sandbox);
   reply = {total_frames:1,index:0,frame:frame({
     cells:Array.from({length:21},(_,i)=>[i%7,Math.floor(i/7)]),

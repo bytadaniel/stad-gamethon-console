@@ -260,6 +260,27 @@ def make_handler(
                     conn = http.client.HTTPConnection(target_host, target_port, timeout=15.0)
                     conn.request("GET", sub_path)
                     resp = conn.getresponse()
+                    disposition = resp.getheader("Content-Disposition")
+                    if disposition and disposition.lower().startswith("attachment"):
+                        try:
+                            self.send_response(resp.status)
+                            self.send_header("Content-Type", resp.getheader("Content-Type") or "application/octet-stream")
+                            self.send_header("Content-Disposition", disposition)
+                            length = resp.getheader("Content-Length")
+                            if length is not None:
+                                self.send_header("Content-Length", length)
+                            else:
+                                self.send_header("Connection", "close")
+                                self.close_connection = True
+                            self.send_header("Cache-Control", "no-store")
+                            self.end_headers()
+                            while chunk := resp.read(65536):
+                                self.wfile.write(chunk)
+                        except (OSError, http.client.HTTPException):
+                            self.close_connection = True
+                        finally:
+                            conn.close()
+                        return
                     data = resp.read()
                     ctype = resp.getheader("Content-Type") or "application/octet-stream"
                     conn.close()
