@@ -3,7 +3,7 @@
 
 from importlib import import_module
 
-CHECKPOINT = "bytadaniel_cp_2"
+CHECKPOINT = "lab_5"
 
 
 def main() -> None:
